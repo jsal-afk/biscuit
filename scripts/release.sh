@@ -1,7 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION=1.0.1
+VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Resources/Info.plist")
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  printf 'Invalid release version in Resources/Info.plist: %s\n' "$VERSION" >&2
+  exit 1
+fi
 BUILD_DIR="${BISCUIT_BUILD_DIR:-$ROOT/build}"
 RELEASE_DIR="${BISCUIT_RELEASE_DIR:-$ROOT/dist}"
 PUBLIC_CONTENT_DIR="${BISCUIT_PUBLIC_CONTENT_DIR:-$ROOT}"
@@ -27,6 +31,10 @@ if [[ -e "$APP_ZIP" || -L "$APP_ZIP" || -e "$APP_DMG" || -L "$APP_DMG" || -e "$S
 fi
 mkdir -p "$BUILD_DIR" "$RELEASE_DIR"
 BISCUIT_SMOKE_BUILD=0 BISCUIT_BUILD_DIR="$BUILD_DIR" "$ROOT/scripts/build.sh"
+if [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist") != "$VERSION" ]]; then
+  printf 'Built app version does not match the release filename.\n' >&2
+  exit 1
+fi
 ARCHIVE_FLAGS=(--norsrc --noextattr --noqtn --noacl --nopersistRootless)
 ditto -c -k "${ARCHIVE_FLAGS[@]}" --keepParent "$APP" "$APP_ZIP"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp/}biscuit-release-source.XXXXXX")"
@@ -60,7 +68,8 @@ mkdir -p "$SRC/docs/images"
 cp "$PUBLIC_CONTENT_DIR/docs/images/translation.png" "$PUBLIC_CONTENT_DIR/docs/images/language-learning.png" \
   "$PUBLIC_CONTENT_DIR/docs/images/image-editor.png" "$SRC/docs/images/"
 cp "$ROOT/scripts/build-chatgpt-web.sh" "$ROOT/scripts/build.sh" "$ROOT/scripts/smoke-chatgpt-web.sh" \
-  "$ROOT/scripts/smoke.sh" "$ROOT/scripts/measure.sh" "$ROOT/scripts/make-icon.swift" "$ROOT/scripts/release.sh" "$SRC/scripts/"
+  "$ROOT/scripts/smoke.sh" "$ROOT/scripts/smoke-mac-update.sh" "$ROOT/scripts/measure.sh" \
+  "$ROOT/scripts/make-icon.swift" "$ROOT/scripts/release.sh" "$SRC/scripts/"
 ditto -c -k "${ARCHIVE_FLAGS[@]}" --keepParent "$SRC" "$SOURCE_ZIP"
 shasum -a 256 "$APP_ZIP" "$APP_DMG" "$SOURCE_ZIP"
 du -sk "$APP" "$APP_ZIP" "$APP_DMG" "$SOURCE_ZIP"

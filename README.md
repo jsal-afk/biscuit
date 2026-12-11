@@ -17,8 +17,6 @@ Biscuit is a macOS menu-bar app for capturing text and images, translating, stud
 
 ## Install
 
-Version 1.1.1 is available from source. The [latest downloadable release](https://github.com/jsal-afk/biscuit/releases/latest) is v1.0.1.
-
 Just ask your agent to install Biscuit with [this link](https://github.com/jsal-afk/biscuit). Please.
 
 ### For a manual installation (If you really want to)

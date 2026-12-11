@@ -17,8 +17,6 @@ Biscuit은 텍스트와 이미지 캡처, 번역, 언어 학습, 화면 가장�
 
 ## 설치
 
-1.1.1은 소스에서 빌드할 수 있습니다. [다운로드할 수 있는 최신 릴리스](https://github.com/jsal-afk/biscuit/releases/latest)는 v1.0.1입니다.
-
 에이전트에게 [이 링크](https://github.com/jsal-afk/biscuit)를 주고 Biscuit을 설치해 달라고 하세요.
 
 ### 직접 설치하려면 (정말 원하신다면)
