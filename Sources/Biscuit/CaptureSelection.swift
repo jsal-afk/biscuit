@@ -92,8 +92,12 @@ final class CaptureSelectionOverlayView: NSView {
         (label as NSString).draw(at: CGPoint(x: box.minX + 13, y: box.minY + 9), withAttributes: attributes)
     }
 
+    private func screenPoint(_ event: NSEvent) -> CGPoint {
+        window?.convertPoint(toScreen: event.locationInWindow) ?? .zero
+    }
+
     override func mouseDown(with event: NSEvent) {
-        let point = NSEvent.mouseLocation
+        let point = screenPoint(event)
         dragOrigin = point
         let rect = CGRect(origin: point, size: .zero)
         selectionRect = rect
@@ -102,11 +106,12 @@ final class CaptureSelectionOverlayView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard let dragOrigin else { return }
+        let point = screenPoint(event)
         let rect = CGRect(
-            x: min(dragOrigin.x, NSEvent.mouseLocation.x),
-            y: min(dragOrigin.y, NSEvent.mouseLocation.y),
-            width: abs(dragOrigin.x - NSEvent.mouseLocation.x),
-            height: abs(dragOrigin.y - NSEvent.mouseLocation.y)
+            x: min(dragOrigin.x, point.x),
+            y: min(dragOrigin.y, point.y),
+            width: abs(dragOrigin.x - point.x),
+            height: abs(dragOrigin.y - point.y)
         )
         onChange(rect)
     }
@@ -114,12 +119,72 @@ final class CaptureSelectionOverlayView: NSView {
     override func mouseUp(with event: NSEvent) {
         guard let dragOrigin else { return }
         self.dragOrigin = nil
-        let current = NSEvent.mouseLocation
+        let current = screenPoint(event)
         onFinish(CGRect(
             x: min(dragOrigin.x, current.x),
             y: min(dragOrigin.y, current.y),
             width: abs(dragOrigin.x - current.x),
             height: abs(dragOrigin.y - current.y)
         ))
+    }
+}
+
+@MainActor
+final class CaptureWindowAimView: NSView {
+    struct Target {
+        let id: CGWindowID
+        let frame: CGRect
+    }
+    private let screenFrame: CGRect
+    private let targets: [Target]
+    private let onSelect: (CGWindowID) -> Void
+    private var highlighted: Target?
+    #if BISCUIT_SMOKE
+    var smokeHighlightedID: CGWindowID? { highlighted?.id }
+    #endif
+
+    init(frame: CGRect, screenFrame: CGRect, targets: [Target], onSelect: @escaping (CGWindowID) -> Void) {
+        self.screenFrame = screenFrame
+        self.targets = targets
+        self.onSelect = onSelect
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+    override var isFlipped: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    private func aim(_ event: NSEvent) {
+        guard let window else { return }
+        let point = window.convertPoint(toScreen: event.locationInWindow)
+        highlighted = targets.first { $0.frame.contains(point) }
+        needsDisplay = true
+    }
+
+    override func mouseMoved(with event: NSEvent) { aim(event) }
+    override func mouseDown(with event: NSEvent) {
+        aim(event)
+        if let highlighted { onSelect(highlighted.id) }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.black.withAlphaComponent(0.18).setFill()
+        bounds.fill()
+        guard let target = highlighted else { return }
+        let rect = CGRect(x: target.frame.minX - screenFrame.minX,
+                          y: screenFrame.maxY - target.frame.maxY,
+                          width: target.frame.width, height: target.frame.height)
+        NSColor.systemBlue.withAlphaComponent(0.22).setFill()
+        NSBezierPath(rect: rect).fill()
+        NSColor.systemBlue.setStroke()
+        let border = NSBezierPath(rect: rect.insetBy(dx: 1, dy: 1))
+        border.lineWidth = 2
+        border.stroke()
     }
 }

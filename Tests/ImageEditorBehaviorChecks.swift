@@ -21,9 +21,24 @@ enum ImageEditorBehaviorChecks {
         try verifyVectorOverlayOrder()
         try verifyCanvasPreviewPixels(in: scratch)
         try verifyUndoRedoRendering()
+        try verifyFreehandAndTextStyles()
         try verifySaveFailureBoundaries(in: root)
         print("ImageEditor point-text sizing and zoom-invariant Canvas pixels, actual public-sidecar upright text, flattening, crop, pixelation, redaction/vector preview order, undo/redo, persistence, rollback, missing-source, and export checks passed")
     }
+    private static func verifyFreehandAndTextStyles() throws {
+        let points = [ImageEditorPoint(x: 0.1, y: 0.2), ImageEditorPoint(x: 0.8, y: 0.7)]
+        let pen = ImageEditorAnnotation(kind: .pen, start: points[0], end: points[1], points: points, colorHex: "#1565C0")
+        let text = ImageEditorAnnotation(kind: .text, start: points[0], end: points[1], text: "Public fixture", bold: false, italic: true)
+        let encoded = try JSONEncoder().encode([pen, text])
+        let decoded = try JSONDecoder().decode([ImageEditorAnnotation].self, from: encoded)
+        try check(decoded == [pen, text], "freehand points and text styles survive sidecar encoding")
+        try check(pen.bounds.width > 0.6 && pen.bounds.height > 0.4, "pen bounds cover the freehand path")
+        let original = try makeStripedImage(width: 128, height: 96)
+        let plain = try ImageEditorRenderer.flattenedPNG(original: original, annotations: [])
+        let annotated = try ImageEditorRenderer.flattenedPNG(original: original, annotations: decoded)
+        try check(plain != annotated, "pen and styled text render into flattened output")
+    }
+
     private static func verifyFlatteningAndPersistence(in root: URL) throws {
         let secret = "PUBLIC_SECRET_1049"
         let original = try makeTextImage(secret: secret)

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.1
+
+- Combine Quick Memo and Todos in one edge panel with photo attachments, memo-to-todo conversion, and review of proposed task changes.
+- Show proofreading edits inline and add searchable clipboard cards with keyboard and click actions.
+- Add a five-action capture palette and improve scrolling capture, previews, floating pins, and image editing.
+- Add fractional window layouts, display moves, timed keep-awake controls, optional shared-folder settings, and a local feedback draft.
+
 ## 1.0.1
 
 - Reduce the bundled ChatGPT Web payload by excluding unreachable packages and unused development/type/source distributions; retain the original tokenizer WASM, browser runtime assets, locales and complete notices.

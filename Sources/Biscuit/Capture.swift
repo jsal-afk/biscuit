@@ -14,7 +14,7 @@ final class CaptureController {
     private let onText: (String) -> Void
     private let onImage: (URL) -> Void
     private let onCopiedText: (String) -> Void
-    private let onCopiedImage: () -> Void
+    private let onCopiedImage: (Data) -> Void
     private let onEditImage: (URL) -> Void
     private var scrollingCaptureSession: CaptureScrollingSession?
     private var selectionTransitionPending = false
@@ -24,6 +24,37 @@ final class CaptureController {
     private var selectionViews: [CaptureSelectionOverlayView] = []
     private var selectedRect: CGRect?
     private var thumbnailShelf: CaptureThumbnailShelf?
+    #if BISCUIT_SMOKE
+    var smokeFrameSource: (@MainActor (CGRect, Set<Int>) async throws -> CGImage)?
+    var smokePasteboard: NSPasteboard?
+    var smokeStore: ((Data) throws -> URL)?
+    var smokeTargetWindows: [CaptureWindowAimView.Target]?
+    var smokeTargetFrameSource: (@MainActor (CGWindowID?) async throws -> CGImage)?
+    var smokeShelf: CaptureThumbnailShelf? { thumbnailShelf }
+    var smokeSelectionWindow: NSWindow? { selectionWindows.first }
+    var smokeScrollingSession: CaptureScrollingSession? { scrollingCaptureSession }
+    #endif
+
+    private var capturePasteboard: NSPasteboard {
+        #if BISCUIT_SMOKE
+        if let smokePasteboard { return smokePasteboard }
+        #endif
+        return .general
+    }
+
+    private var capturePermissionGranted: Bool {
+        #if BISCUIT_SMOKE
+        if smokeFrameSource != nil { return true }
+        #endif
+        return CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+    }
+
+    private func acquireFrame(_ area: CGRect, excluding windowNumbers: Set<Int> = []) async throws -> CGImage {
+        #if BISCUIT_SMOKE
+        if let smokeFrameSource { return try await smokeFrameSource(area, windowNumbers) }
+        #endif
+        return try await CaptureScreenImage.capture(area, excludingWindowNumbers: windowNumbers)
+    }
     private static let cornerThumbnailsKey = "capture.cornerThumbnails"
     private static let thumbnailAutoHideKey = "capture.cornerThumbnailsAutoHide"
     var cornerThumbnailsEnabled: Bool { BiscuitPreferences.defaults.bool(forKey: Self.cornerThumbnailsKey) }
@@ -43,7 +74,7 @@ final class CaptureController {
         onText: @escaping (String) -> Void,
         onImage: @escaping (URL) -> Void,
         onCopiedText: @escaping (String) -> Void,
-        onCopiedImage: @escaping () -> Void,
+        onCopiedImage: @escaping (Data) -> Void,
         onEditImage: @escaping (URL) -> Void
     ) {
         BiscuitPreferences.defaults.register(defaults: [
@@ -85,6 +116,138 @@ final class CaptureController {
     func selectScrollingImage() {
         beginSelection(.scrollingImage)
     }
+
+    func selectWindowImage() { selectTargetImage(window: true) }
+    func selectDisplayImage() { selectTargetImage(window: false) }
+
+    private func selectTargetImage(window: Bool) {
+        guard scrollingCaptureSession == nil, !selectionTransitionPending,
+              !captureOperationInProgress, selectionWindows.isEmpty else {
+            presentError(CaptureFailure.captureAlreadyActive)
+            return
+        }
+        #if BISCUIT_SMOKE
+        if let source = smokeTargetFrameSource {
+            if window {
+                guard let targets = smokeTargetWindows, !targets.isEmpty,
+                      let screen = BiscuitPresentation.qaScreen() else {
+                    presentError(CaptureFailure.displayUnavailable)
+                    return
+                }
+                showWindowAim(targets: targets, frames: [screen.visibleFrame]) { id in
+                    try await source(id)
+                }
+            } else {
+                runTargetCapture { try await source(nil) }
+            }
+            return
+        }
+        #endif
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            presentScreenPermissionError()
+            return
+        }
+        captureOperationInProgress = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                if window {
+                    let windows = content.windows.filter {
+                        guard let app = $0.owningApplication else { return false }
+                        return app.processID != ProcessInfo.processInfo.processIdentifier && $0.windowLayer == 0 &&
+                            $0.frame.width >= 3 && $0.frame.height >= 3
+                    }
+                    guard !windows.isEmpty, let primary = NSScreen.screens.first else {
+                        throw CaptureFailure.displayUnavailable
+                    }
+                    let targets = windows.map { candidate in
+                        CaptureWindowAimView.Target(id: candidate.windowID,
+                            frame: CGRect(x: candidate.frame.minX, y: primary.frame.maxY - candidate.frame.maxY,
+                                          width: candidate.frame.width, height: candidate.frame.height))
+                    }
+                    self.captureOperationInProgress = false
+                    self.showWindowAim(targets: targets, frames: NSScreen.screens.map(\.frame)) { id in
+                        guard let selected = windows.first(where: { $0.windowID == id }) else {
+                            throw CaptureFailure.displayUnavailable
+                        }
+                        return try await Self.acquireTarget(SCContentFilter(desktopIndependentWindow: selected))
+                    }
+                } else {
+                    let point = NSEvent.mouseLocation
+                    guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) ?? NSScreen.main,
+                          let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                          let display = content.displays.first(where: { $0.displayID == number.uint32Value }) else {
+                        throw CaptureFailure.displayUnavailable
+                    }
+                    self.captureOperationInProgress = false
+                    self.runTargetCapture {
+                        try await Self.acquireTarget(SCContentFilter(display: display, excludingWindows: []))
+                    }
+                }
+            } catch {
+                self.captureOperationInProgress = false
+                self.presentError(error)
+            }
+        }
+    }
+
+    private func showWindowAim(targets: [CaptureWindowAimView.Target], frames: [CGRect],
+                               acquire: @escaping @MainActor (CGWindowID) async throws -> CGImage) {
+        for frame in frames {
+            let overlay = CaptureSelectionWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+            overlay.level = .screenSaver
+            overlay.backgroundColor = .clear
+            overlay.isOpaque = false
+            overlay.hasShadow = false
+            overlay.isReleasedWhenClosed = false
+            overlay.acceptsMouseMovedEvents = true
+            overlay.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            overlay.onCancel = { [weak self] in self?.cancelSelection() }
+            overlay.contentView = CaptureWindowAimView(frame: CGRect(origin: .zero, size: frame.size),
+                screenFrame: frame, targets: targets) { [weak self] id in
+                guard let self else { return }
+                self.closeSelectionWindows()
+                self.runTargetCapture {
+                    try await Task.sleep(nanoseconds: 150_000_000)
+                    return try await acquire(id)
+                }
+            }
+            selectionWindows.append(overlay)
+        }
+        for overlay in selectionWindows { _ = BiscuitPresentation.show(overlay, key: false) }
+        _ = BiscuitPresentation.show(selectionWindows.first)
+    }
+
+    private func runTargetCapture(_ acquire: @escaping @MainActor () async throws -> CGImage) {
+        captureOperationInProgress = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.captureOperationInProgress = false }
+            do {
+                let image = try await acquire()
+                await self.storeCapturedImage(image) { _ in }
+            } catch {
+                self.presentError(error)
+            }
+        }
+    }
+
+    private static func acquireTarget(_ filter: SCContentFilter) async throws -> CGImage {
+        let scale = CGFloat(filter.pointPixelScale)
+        let bounds = filter.contentRect
+        guard scale.isFinite, scale > 0, bounds.width > 0, bounds.height > 0,
+              bounds.width * scale <= CGFloat(ScrollingCaptureLimits.maximumDimension),
+              bounds.height * scale <= CGFloat(ScrollingCaptureLimits.maximumDimension),
+              ScrollingCaptureLimits.permits(width: Int(ceil(bounds.width * scale)), height: Int(ceil(bounds.height * scale))) else {
+            throw CaptureFailure.imageTooLarge
+        }
+        let configuration = SCStreamConfiguration()
+        configuration.width = Int(ceil(bounds.width * scale))
+        configuration.height = Int(ceil(bounds.height * scale))
+        configuration.showsCursor = false
+        return try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+    }
     func selectForText(_ completion: @escaping (String) -> Void) {
         beginSelection(.textResult(completion))
     }
@@ -114,7 +277,7 @@ final class CaptureController {
             return
         }
 #endif
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+        guard capturePermissionGranted else {
             presentScreenPermissionError()
             completeWithEmptyText(action)
             return
@@ -199,8 +362,9 @@ final class CaptureController {
         let startedAt = ProcessInfo.processInfo.systemUptime
         let session = CaptureScrollingSession(
             selection: area,
-            captureFrame: { windowNumbers in
-                try await CaptureScreenImage.capture(area, excludingWindowNumbers: windowNumbers)
+            captureFrame: { [weak self] windowNumbers in
+                guard let self else { throw CaptureFailure.displayUnavailable }
+                return try await self.acquireFrame(area, excluding: windowNumbers)
             },
             onComplete: { [weak self] image in
                 guard let self else { return }
@@ -228,6 +392,9 @@ final class CaptureController {
                 self.presentError(error)
             }
         )
+        #if BISCUIT_SMOKE
+        session.smokeDisableMonitors = smokeFrameSource != nil
+        #endif
         scrollingCaptureSession = session
         session.present()
     }
@@ -343,7 +510,7 @@ final class CaptureController {
         }
         captureOperationInProgress = true
         defer { captureOperationInProgress = false }
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+        guard capturePermissionGranted else {
             presentScreenPermissionError()
             completion(.failure(CaptureFailure.permissionDenied))
             return
@@ -354,7 +521,7 @@ final class CaptureController {
         do {
             let image: CGImage
             do {
-                image = try await CaptureScreenImage.capture(area)
+                image = try await acquireFrame(area)
             } catch {
                 captureMilliseconds = Self.elapsedMilliseconds(since: captureStartedAt)
                 throw error
@@ -384,13 +551,21 @@ final class CaptureController {
         completion: (Result<URL, Error>) -> Void
     ) async {
         do {
-            let (data, url) = try await Task.detached(priority: .userInitiated) {
-                let data = try CaptureScreenImage.pngData(from: image)
-                let url = try CaptureScreenImage.store(data)
-                return (data, url)
+            let data = try await Task.detached(priority: .userInitiated) {
+                try CaptureScreenImage.pngData(from: image)
             }.value
-            NSPasteboard.general.clearContents()
-            let copied = NSPasteboard.general.setData(data, forType: .png)
+            let url: URL
+            #if BISCUIT_SMOKE
+            if let smokeStore {
+                url = try smokeStore(data)
+            } else {
+                url = try await Task.detached(priority: .userInitiated) { try CaptureScreenImage.store(data) }.value
+            }
+            #else
+            url = try await Task.detached(priority: .userInitiated) { try CaptureScreenImage.store(data) }.value
+            #endif
+            capturePasteboard.clearContents()
+            let copied = capturePasteboard.setData(data, forType: .png)
             if !copied {
                 presentError(CaptureFailure.pasteboardWriteFailed)
             }
@@ -399,15 +574,16 @@ final class CaptureController {
                     thumbnailShelf = CaptureThumbnailShelf(
                         onText: { [weak self] text in self?.onText(text) },
                         onCopiedText: { [weak self] text in self?.onCopiedText(text) },
-                        onCopiedImage: { [weak self] in self?.onCopiedImage() },
+                        onCopiedImage: { [weak self] png in self?.onCopiedImage(png) },
                         onEditImage: { [weak self] url in self?.onEditImage(url) },
-                        autoHideEnabled: cornerThumbnailsAutoHideEnabled
+                        autoHideEnabled: cornerThumbnailsAutoHideEnabled,
+                        pasteboard: capturePasteboard
                     )
                 }
                 thumbnailShelf?.append(image: image, fileURL: url)
             }
             onImage(url)
-            if copied { onCopiedImage() }
+            if copied { onCopiedImage(data) }
             if let measurement {
                 recordImageMeasurement(
                     area: measurement.area, startedAt: measurement.startedAt,

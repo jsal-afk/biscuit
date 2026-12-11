@@ -233,7 +233,7 @@ enum SettingsBehaviorChecks {
             defaultCodes: AppDelegate.defaultCodes,
             defaultModifiers: AppDelegate.defaultModifiers
         )
-        check(AppDelegate.shortcutNames.count == 6
+        check(AppDelegate.shortcutNames.indices.contains(scrollingIndex)
               && AppDelegate.shortcutNames[scrollingIndex] == "Capture scrolling image"
               && appShortcut?.0 == UInt32(kVK_ANSI_S)
               && appShortcut?.1 == UInt32(optionKey),
@@ -275,9 +275,12 @@ enum SettingsBehaviorChecks {
         check(offer.consume(now: now, enabled: false) == nil, "revoked consent cannot return pending text")
         check(!offer.isAvailable(now: now, enabled: true), "re-enabling consent does not restore a consumed offer")
 
+        defaults.set(["fr"], forKey: "AppleLanguages")
         SettingsPreferences.setInterfaceLanguage(.english, defaults: defaults)
         check(SettingsPreferences.interfaceLanguage(defaults: defaults) == .english, "saved supported interface language")
-        check(defaults.object(forKey: "AppleLanguages") == nil, "interface language selection avoids AppleLanguages overrides")
+        check(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"] == nil,
+              "an explicit interface language must not override the user's system language list")
+        defaults.set(["fr"], forKey: "AppleLanguages")
         SettingsPreferences.setInterfaceLanguage(.system, defaults: defaults)
         check(SettingsPreferences.interfaceLanguage(defaults: defaults) == .system, "system language can be restored")
         check(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"] == nil, "system language leaves the isolated suite without a language override")

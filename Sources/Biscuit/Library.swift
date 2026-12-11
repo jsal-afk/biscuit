@@ -1,6 +1,7 @@
 import AppKit
 import ImageIO
 import Foundation
+import UniformTypeIdentifiers
 
 public enum LibraryItemKind: String, Codable {
     case text
@@ -579,6 +580,8 @@ private struct LibraryArchive: Codable {
     }
     #if BISCUIT_SMOKE
     func smokeUsePasteboard(_ pasteboard: NSPasteboard) { self.pasteboard = pasteboard }
+    weak var smokeImageChooserParent: NSWindow?
+    func smokeImageEditor(for id: UUID) -> ImageEditorWindowController? { imageEditorWindows[id] }
     #endif
 
     public func addText(_ text: String) {
@@ -605,6 +608,28 @@ private struct LibraryArchive: Codable {
             present(error)
         }
     }
+    public func openImageFile() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak self, panel] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.editImage(forImageURL: url)
+        }
+        #if BISCUIT_SMOKE
+        ParityFixtureApplication.prepareFilePanel(panel)
+        let parent = window?.isVisible == true ? window : smokeImageChooserParent
+        #else
+        let parent = window?.isVisible == true ? window : nil
+        #endif
+        if let parent {
+            BiscuitPresentation.beginSheet(panel, for: parent, completionHandler: completion)
+        } else {
+            BiscuitPresentation.begin(panel, for: nil, completionHandler: completion)
+        }
+    }
+
     public func editImage(forImageURL url: URL) {
         guard let store else {
             present(startupError ?? LibraryStoreError.itemUnavailable)

@@ -11,6 +11,8 @@ enum ScrollingCaptureBehaviorChecks {
         try verifyBandOrderAndExactRows()
         try verifyStationaryFramesAndRecovery()
         try verifyDirectionAndCancellation()
+        try verifyStickyHeader()
+        try verifyLateStickyHeader()
         try verifyPixelBudget()
         print("Scrolling capture behavior checks passed")
     }
@@ -111,10 +113,94 @@ enum ScrollingCaptureBehaviorChecks {
         try check(!ScrollingCaptureLimits.permits(width: 1, height: 32_769), "height beyond the image dimension limit is rejected")
     }
 
-    private static func makeViewport(width: Int, height: Int, globalTop: Int, bandHeight: Int) throws -> CGImage {
+    private static func verifyStickyHeader() throws {
+        let width = 192, height = 240, step = 80
+        for header in [12, 32, 60] {
+            let expected = try makeViewport(width: width, height: height + 2 * step, globalTop: 0, bandHeight: 120, stickyHeader: header)
+            for offsets in [[0, step, step * 2], [step * 2, step, 0]] {
+                var sequence = ScrollingCaptureSequence()
+                for (index, offset) in offsets.enumerated() {
+                    let frame = try makeViewport(width: width, height: height, globalTop: offset, bandHeight: 120, stickyHeader: header)
+                    let result = try sequence.append(frame)
+                    try check(index == 0 ? isFirstFrame(result) : isAppended(result), "sticky header \(header) frame \(index) aligns")
+                }
+                let image = try sequence.finish()
+                try check(try rasterBytes(image) == rasterBytes(expected), "sticky header \(header) appears exactly once in either direction")
+            }
+        }
+    }
+
+    private static func verifyLateStickyHeader() throws {
+        let width = 192, height = 240, step = 80, header = 32
+        // The header is part of the document at row 64. It becomes fixed only
+        // after the initial viewport; its black pixel lettering spells HEADER.
+        var down = ScrollingCaptureSequence()
+        for (index, offset) in [0, step, step * 2].enumerated() {
+            let frame = try makeLateViewport(width: width, height: height, top: offset, fixed: index > 0)
+            let result = try down.append(frame)
+            try check(index == 0 ? isFirstFrame(result) : isAppended(result), "late downward header frame \(index) aligns")
+        }
+        let downExpected = try makeLateViewport(width: width, height: 400, top: 0, fixed: false)
+        try check(try rasterBytes(down.finish()) == rasterBytes(downExpected),
+                  "late downward fixed header and its text occur once in exact document pixels")
+
+        var up = ScrollingCaptureSequence()
+        for (index, offset) in [step * 3, step * 2, step].enumerated() {
+            let frame = try makeLateViewport(width: width, height: height, top: offset, fixed: index > 0)
+            let result = try up.append(frame)
+            try check(index == 0 ? isFirstFrame(result) : isAppended(result), "late upward header frame \(index) aligns")
+        }
+        // The last viewport's first 32 document rows are hidden by the fixed
+        // header. They cannot be reconstructed from these frames.
+        let upExpected = try makeLateViewport(width: width, height: 400, top: step + header,
+                                              fixed: true, prefixOnly: true)
+        try check(try rasterBytes(up.finish()) == rasterBytes(upExpected),
+                  "late upward header occurs once and previously occluded overlap is recovered")
+    }
+
+    private static func makeLateViewport(width: Int, height: Int, top: Int, fixed: Bool,
+                                         prefixOnly: Bool = false) throws -> CGImage {
+        let glyphs: [[UInt8]] = [
+            [17,17,17,31,17,17,17], [31,16,16,30,16,16,31],
+            [14,17,17,31,17,17,17], [30,17,17,17,17,17,30],
+            [31,16,16,30,16,16,31], [30,17,17,30,20,18,17]
+        ]
         var bytes = [UInt8](repeating: 255, count: width * height * 4)
         for y in 0..<height {
-            let globalY = globalTop + y
+            let globalY = top + y - (prefixOnly ? min(y, 32) : 0)
+            let headerY: Int? = fixed && y < 32 ? y : (64..<96).contains(globalY) ? globalY - 64 : nil
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                if let headerY {
+                    let gx = x - 24, gy = headerY - 12
+                    let letter = gx / 6, column = gx % 6
+                    let ink = gx >= 0 && gy >= 0 && gy < 7 && letter < glyphs.count &&
+                        column < 5 && (glyphs[letter][gy] & (1 << (4 - column))) != 0
+                    bytes[i] = ink ? 10 : 225
+                    bytes[i + 1] = ink ? 10 : 225
+                    bytes[i + 2] = ink ? 10 : 225
+                } else {
+                    let band = globalY / 120, within = globalY % 120
+                    bytes[i] = UInt8(24 + (band * 27) % 208)
+                    bytes[i + 1] = UInt8(20 + globalY % 220)
+                    bytes[i + 2] = ((x / 5 + within / 6 + band) & 1) == 0 ? 32 : 220
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)),
+                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
+            throw CheckFailure(description: "late header fixture could not be created")
+        }
+        return image
+    }
+
+    private static func makeViewport(width: Int, height: Int, globalTop: Int, bandHeight: Int, stickyHeader: Int = 0) throws -> CGImage {
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        for y in 0..<height {
+            let globalY = y < stickyHeader ? y : globalTop + y
             let band = globalY / bandHeight
             let withinBand = globalY % bandHeight
             for x in 0..<width {

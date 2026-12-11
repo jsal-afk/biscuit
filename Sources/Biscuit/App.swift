@@ -26,6 +26,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         self?.capture.updateImageFileURL(from: oldURL, to: newURL, title: title)
     })
     private let todos = TodoController()
+    private lazy var capturePalette = CapturePalette { [weak self] in self?.captureChoice($0) }
+    private lazy var feedback = FeedbackController()
+    lazy var sharedSettings = SharedPortableSettings(defaults: BiscuitPreferences.defaults) { [weak self] in self?.portableSettingsImported() }
+    private let proofreading = ProofreadingController()
+    private let lockKeepAwake = LockKeepAwake()
+    private lazy var lockControls = LockAwakeControls(power: lockKeepAwake)
+    private lazy var arrangement = WindowArrangement { [weak self] title, detail in self?.message(title, detail) }
+    private lazy var clipboardHistory = ClipboardHistoryController(defaults: BiscuitPreferences.defaults)
     private lazy var language: LanguageController = LanguageController(
         onCopied: { [weak self] text in self?.notifyCopied(text) },
         onOfferAfterCopyChanged: { [weak self] enabled in self?.copyOfferPreferenceChanged(enabled: enabled) }
@@ -36,8 +44,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }, onImage: { [weak self] url in
         self?.library.addImage(url)
     }, onCopiedText: { [weak self] text in
+        self?.clipboardHistory.recordCopiedText(text)
         self?.copyNotification.showCopiedText(text)
-    }, onCopiedImage: { [weak self] in
+    }, onCopiedImage: { [weak self] png in
+        self?.clipboardHistory.recordCopiedPNG(png)
         self?.copyNotification.showCopiedImage()
     }, onEditImage: { [weak self] url in
         self?.library.editImage(forImageURL: url)
@@ -56,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 controlMask: UInt32(controlKey)
             )
         },
-        onTranslate: { [weak self] text in self?.language.show(text: text, mode: .translate) }
+        onTranslate: { [weak self] text in self?.language.show(text: text, mode: .translate, transientResult: true) }
     )
     private var updateClient = BiscuitUpdateClient()
 #if BISCUIT_SMOKE
@@ -80,14 +90,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var hotkeys: [EventHotKeyRef] = []
     private var handler: EventHandlerRef?
     private var shortcutErrors: [String] = []
-    static let shortcutNames = ["Copy area text", "Translate area", "Learn from area", "Todos", "Capture image", "Capture scrolling image"]
-    static let defaultCodes: [UInt32] = [UInt32(kVK_ANSI_C), UInt32(kVK_ANSI_T), UInt32(kVK_ANSI_L), UInt32(kVK_ANSI_D), UInt32(kVK_ANSI_4), UInt32(kVK_ANSI_S)]
-    static let defaultModifiers: [UInt32] = [UInt32(optionKey), UInt32(optionKey), UInt32(optionKey), UInt32(optionKey), UInt32(cmdKey | shiftKey), UInt32(optionKey)]
+    static let shortcutNames = ["Copy area text", "Translate area", "Learn from area", "Todos", "Capture image", "Capture scrolling image",
+                                "Quick Memo", "Proofread Selection", "Lock & Keep Awake", "Clipboard History", "Capture Menu", "Arrange Window"]
+    static let defaultCodes = [kVK_ANSI_C, kVK_ANSI_T, kVK_ANSI_L, kVK_ANSI_D, kVK_ANSI_4, kVK_ANSI_S,
+                               kVK_ANSI_D, kVK_ANSI_F, kVK_ANSI_A, kVK_ANSI_V, kVK_ANSI_3, kVK_ANSI_A].map(UInt32.init)
+    static let defaultModifiers = [optionKey, optionKey, optionKey, optionKey | shiftKey, cmdKey | shiftKey, optionKey,
+                                   optionKey, optionKey, controlKey | cmdKey, cmdKey | shiftKey, cmdKey | shiftKey, controlKey | optionKey].map(UInt32.init)
 
     private var deferredTermination = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !deferredTermination else { return .terminateLater }
+        guard todos.flush() else { return .terminateCancel }
 #if BISCUIT_SMOKE
         if updateConfirmationInProgress || updaterMessageInProgress {
             return .terminateCancel
@@ -200,8 +214,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         status.button?.toolTip = BiscuitLocalization.string("biscuit — capture, translate, remember")
         lastText = library.store?.items.first(where: { $0.kind == .text })?.text ?? ""
         rebuildMenu()
+#if BISCUIT_SMOKE
+        if CommandLine.arguments.contains("--smoke-mac-update") || CommandLine.arguments.contains("--smoke-mac-parity") {
+            Task { await BiscuitMacUpdateChecks.run(owner: self) }
+            return
+        }
+#endif
         registerHotkeys()
         todos.startEdgeMonitoring()
+        clipboardHistory.start()
+        if BiscuitPreferences.defaults.bool(forKey: ClipboardHistoryController.enabledKey), let store = library.store { clipboardHistory.importRecent(store) }
+        sharedSettings.start()
         scheduleAutomaticUpdateCheck(afterNanoseconds: 30_000_000_000)
         #if BISCUIT_SMOKE
         if CommandLine.arguments.contains("--smoke") {
@@ -216,6 +239,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else if CommandLine.arguments.contains("--show-todos") {
             todos.toggle()
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        lockKeepAwake.cancel()
     }
 #if BISCUIT_SMOKE
     private func configureSmokeUpdateSource() {
@@ -276,8 +303,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let heading = menu.addItem(withTitle: BiscuitLocalization.string("biscuit · local by default"), action: nil, keyEquivalent: "")
         heading.isEnabled = false
         menu.addItem(.separator())
+        add(menu, "Capture Menu", #selector(showCaptureMenu), shortcutIndex: 10)
         add(menu, "Capture & Copy Image", #selector(imageArea), shortcutIndex: 4)
+        add(menu, "Capture Window…", #selector(captureWindowImage))
+        add(menu, "Capture Full Screen", #selector(captureDisplayImage))
         add(menu, "Capture Scrolling Image…", #selector(scrollingImage), shortcutIndex: 5)
+        add(menu, "Open Image to Edit…", #selector(openImageToEdit))
+        menu.addItem(.separator())
         add(menu, "Capture Area & Copy", #selector(copyArea), shortcutIndex: 0)
         add(menu, "Capture Area & Translate", #selector(translateArea), shortcutIndex: 1)
         add(menu, "Translate Last Result", #selector(translateLast))
@@ -286,6 +318,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         add(menu, "Open Study Notes", #selector(showStudyNotes))
         menu.addItem(.separator())
         add(menu, "Todos", #selector(showTodos), shortcutIndex: 3)
+        add(menu, "Quick Memo", #selector(showMemo), shortcutIndex: 6)
+        add(menu, "Proofread Selection…", #selector(proofreadSelection), shortcutIndex: 7)
+        menu.addItem(.separator())
+        add(menu, "Arrange Window…", #selector(arrangeWindow), shortcutIndex: 11)
+        add(menu, "Lock Screen", #selector(lockAndKeepAwake), shortcutIndex: 8)
+        add(menu, "Keep Awake Options…", #selector(showAwakeControls))
+        if lockKeepAwake.isActive { add(menu, "Stop Keeping Awake", #selector(stopKeepingAwake)) }
         menu.addItem(.separator())
 
         menu.addItem(recentItemsMenuItem(kind: .text, title: "Recent Results"))
@@ -294,6 +333,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let more = NSMenuItem(title: BiscuitLocalization.string("History & Clipboard"), action: nil, keyEquivalent: "")
         let moreMenu = NSMenu(title: BiscuitLocalization.string("History & Clipboard"))
         add(moreMenu, "History — Search & Re-copy…", #selector(showLibrary))
+        add(moreMenu, "Clipboard History…", #selector(showClipboardHistory),
+            shortcutIndex: BiscuitPreferences.defaults.bool(forKey: ClipboardHistoryController.enabledKey) ? 9 : nil)
         add(moreMenu, "Translate Clipboard Text…", #selector(translateClipboard))
         add(moreMenu, "Learn from Clipboard Text…", #selector(learnClipboard))
         more.submenu = moreMenu
@@ -301,6 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(.separator())
         add(menu, "Settings…", #selector(showSettings))
         add(menu, "Permissions & Getting Started…", #selector(permissions))
+        add(menu, "Send Feedback…", #selector(showFeedback))
         let summary = menu.addItem(
             withTitle: BiscuitLocalization.string("Measurement Summary…"),
             action: #selector(showMeasurementSummary),
@@ -701,6 +743,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
     @objc func showLibrary() { library.show() }
     @objc func showTodos() { todos.toggle() }
+    @objc private func showMemo() { todos.toggleMemo() }
+    @objc private func proofreadSelection() { proofreading.show() }
+    @objc private func arrangeWindow() { arrangement.show() }
+    @objc private func lockAndKeepAwake() { lockControls.performShortcut() }
+    @objc private func showAwakeControls() { lockControls.show() }
+    @objc private func showFeedback() { feedback.show() }
+    @objc private func stopKeepingAwake() { lockKeepAwake.cancel() }
+    @objc private func showClipboardHistory() { clipboardHistory.show() }
+    @objc private func captureWindowImage() { capture.selectWindowImage() }
+    @objc private func captureDisplayImage() { capture.selectDisplayImage() }
+    @objc private func openImageToEdit() { library.openImageFile() }
+    @objc private func showCaptureMenu() { capturePalette.toggle() }
+    private func captureChoice(_ choice: CaptureChoice) {
+        switch choice {
+        case .area: imageArea()
+        case .window: captureWindowImage()
+        case .fullScreen: captureDisplayImage()
+        case .scrolling: scrollingImage()
+        case .edit: openImageToEdit()
+        }
+    }
+
+    func clipboardMonitoringChanged(_ enabled: Bool) {
+        clipboardHistory.setEnabled(enabled)
+        if enabled, let store = library.store { clipboardHistory.importRecent(store) }
+        registerHotkeys()
+    }
+
+    func portableSettingsImported() {
+        let defaults = BiscuitPreferences.defaults
+        copyOfferPreferenceChanged(enabled: SettingsPreferences.offerTranslationAfterCopy(defaults: defaults))
+        capture.setCornerThumbnailsEnabled(capture.cornerThumbnailsEnabled)
+        capture.setCornerThumbnailsAutoHideEnabled(capture.cornerThumbnailsAutoHideEnabled)
+        registerHotkeys()
+        settingsController?.refreshShortcutRecorders()
+    }
     @objc func showStudyNotes() { language.showStudyNotes() }
     @objc func permissions() {
         let alert = NSAlert()
@@ -747,9 +825,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         _ = BiscuitPresentation.runModal(alert)
     }
 
+    func recheckSystemShortcuts() { registerHotkeys() }
+#if BISCUIT_SMOKE
+    var fixtureStatusMenu: NSMenu? { status?.menu }
+    var fixtureSystemShortcuts: Set<SystemShortcutInventory.Chord> = []
+#endif
+
     private func registerHotkeys() {
+#if BISCUIT_SMOKE
+        let fixture = CommandLine.arguments.contains("--smoke-mac-update") || CommandLine.arguments.contains("--smoke-mac-parity")
+        let systemShortcuts = fixture ? fixtureSystemShortcuts : SystemShortcutInventory.enabled()
+#else
+        let systemShortcuts = SystemShortcutInventory.enabled()
+#endif
         hotkeys.forEach { UnregisterEventHotKey($0) }; hotkeys.removeAll(); shortcutErrors.removeAll()
-        if handler == nil {
+        var needsHandler = handler == nil
+#if BISCUIT_SMOKE
+        if fixture { needsHandler = false }
+#endif
+        if needsHandler {
             var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
             let owner = Unmanaged.passUnretained(self).toOpaque()
             InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
@@ -762,7 +856,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }, 1, &event, owner, &handler)
         }
         for index in Self.shortcutNames.indices {
+            if index == 9 && !BiscuitPreferences.defaults.bool(forKey: ClipboardHistoryController.enabledKey) { continue }
             let (code, modifiers) = shortcut(index)
+            if index == 10 && SystemShortcutInventory.conflicts(code: code, modifiers: modifiers, enabled: systemShortcuts) {
+                shortcutErrors.append(BiscuitLocalization.string("Capture Menu: this shortcut is reserved by macOS. Change it here, or disable the matching screenshot shortcut in Keyboard Settings, then recheck."))
+                continue
+            }
+#if BISCUIT_SMOKE
+            if fixture { continue }
+#endif
             var ref: EventHotKeyRef?
             let result = RegisterEventHotKey(code, modifiers, EventHotKeyID(signature: 0x42495343, id: UInt32(index)), GetApplicationEventTarget(), 0, &ref)
             if result == noErr, let ref { hotkeys.append(ref) }
@@ -779,7 +881,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             if !copyNotification.repeatCopy() { copyArea() }
         case 1:
             if let text = copyNotification.takeTranslationText() {
-                language.show(text: text, mode: .translate)
+                language.show(text: text, mode: .translate, transientResult: true)
             } else {
                 translateArea()
             }
@@ -787,16 +889,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case 3: showTodos()
         case 4: imageArea()
         case 5: capture.selectScrollingImage()
+        case 6: showMemo()
+        case 7: proofreadSelection()
+        case 8: lockAndKeepAwake()
+        case 9: showClipboardHistory()
+        case 10: showCaptureMenu()
+        case 11: arrangement.performShortcut()
         default: break
         }
     }
     private func shortcut(_ index: Int) -> (UInt32, UInt32) {
-        SettingsPreferences.resolvedShortcut(
-            index: index,
-            defaults: BiscuitPreferences.defaults,
-            defaultCodes: Self.defaultCodes,
-            defaultModifiers: Self.defaultModifiers
-        ) ?? (0, 0)
+        let defaults = BiscuitPreferences.defaults
+        if index == 6, defaults.object(forKey: "shortcut.6.modifiers") == nil,
+           shortcut(3) == (Self.defaultCodes[6], Self.defaultModifiers[6]) {
+            return (Self.defaultCodes[6], UInt32(optionKey | shiftKey))
+        }
+        return SettingsPreferences.resolvedShortcut(index: index, defaults: defaults, defaultCodes: Self.defaultCodes,
+                                                   defaultModifiers: Self.defaultModifiers) ?? (0, 0)
     }
     func settingsShortcut(_ index: Int) -> (UInt32, UInt32) { shortcut(index) }
 
@@ -804,17 +913,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         BiscuitPreferences.defaults.set(Int(code), forKey: "shortcut.\(index).code")
         BiscuitPreferences.defaults.set(Int(modifiers), forKey: "shortcut.\(index).modifiers")
         registerHotkeys()
+        settingsController?.refreshShortcutRecorders()
     }
 
     func resetSettingsShortcut(_ index: Int) -> (UInt32, UInt32) {
-        guard let value = SettingsPreferences.resetShortcut(
-            index: index,
-            defaults: BiscuitPreferences.defaults,
-            defaultCodes: Self.defaultCodes,
-            defaultModifiers: Self.defaultModifiers
-        ) else { return (0, 0) }
+        let defaults = BiscuitPreferences.defaults
+        defaults.removeObject(forKey: "shortcut.\(index).code")
+        defaults.removeObject(forKey: "shortcut.\(index).modifiers")
         registerHotkeys()
-        return value
+        settingsController?.refreshShortcutRecorders()
+        return shortcut(index)
     }
 
     func settingsShortcutRecording(_ recording: Bool) {
@@ -933,9 +1041,8 @@ final class ShortcutRecorder: NSButton {
         recording = false; onChange(code, modifiers); onRecording(false); refresh()
     }
     private func refresh() {
-        let names: [UInt32: String] = [8:"C",17:"T",37:"L",2:"D",21:"4",23:"5",4:"H",1:"S",0:"A",35:"P",49:BiscuitLocalization.string("Space"),36:BiscuitLocalization.string("Return")]
-        let key = names[code] ?? BiscuitLocalization.format("Key %d", arguments: [Int(code)])
-        title = (modifiers & UInt32(controlKey) != 0 ? "⌃" : "") + (modifiers & UInt32(optionKey) != 0 ? "⌥" : "") + (modifiers & UInt32(shiftKey) != 0 ? "⇧" : "") + (modifiers & UInt32(cmdKey) != 0 ? "⌘" : "") + key
+        title = SettingsPreferences.shortcutLabel(code: code, modifiers: modifiers, commandMask: UInt32(cmdKey),
+                                                  shiftMask: UInt32(shiftKey), optionMask: UInt32(optionKey), controlMask: UInt32(controlKey))
     }
 }
 
@@ -943,7 +1050,13 @@ final class ShortcutRecorder: NSButton {
 @main
 struct BiscuitMain {
     @MainActor static func main() {
+#if BISCUIT_SMOKE
+        let foregroundSafe = CommandLine.arguments.contains("--smoke-mac-update") || CommandLine.arguments.contains("--smoke-mac-parity")
+        let app = foregroundSafe ? ParityFixtureApplication.shared : NSApplication.shared
+        guard !foregroundSafe || app is ParityFixtureApplication else { fputs("Cannot isolate fixture activation.\n", stderr); exit(2) }
+#else
         let app = NSApplication.shared
+#endif
         let delegate = AppDelegate(); app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
     }

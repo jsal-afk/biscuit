@@ -1,6 +1,26 @@
 import AppKit
 import Carbon
 
+private final class CopyToastView: NSVisualEffectView {
+    var onSwipeRight: (() -> Void)?
+    override func swipe(with event: NSEvent) {
+        if event.deltaX > 0 { onSwipeRight?() }
+        else { super.swipe(with: event) }
+    }
+}
+
+private final class CopyToastPanel: NSPanel {
+    var onSwipeRight: (() -> Void)?
+    override func sendEvent(_ event: NSEvent) {
+        if (event.type == .swipe && event.deltaX > 0) ||
+            (event.type == .scrollWheel && event.scrollingDeltaX > 35 && abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)) {
+            onSwipeRight?()
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+
 @MainActor
 final class CopyNotificationController {
     private let duration: () -> TimeInterval
@@ -30,7 +50,7 @@ final class CopyNotificationController {
         self.shortcutLabel = shortcutLabel
         self.onTranslate = onTranslate
 
-        panel = NSPanel(
+        panel = CopyToastPanel(
             contentRect: NSRect(x: 0, y: 0, width: 330, height: 112),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -115,7 +135,9 @@ final class CopyNotificationController {
         panel.backgroundColor = .clear
         panel.hasShadow = true
 
-        let effect = NSVisualEffectView()
+        let effect = CopyToastView()
+        effect.onSwipeRight = { [weak self] in self?.dismiss() }
+        (panel as? CopyToastPanel)?.onSwipeRight = { [weak self] in self?.dismiss() }
         effect.material = .hudWindow
         effect.blendingMode = .behindWindow
         effect.state = .active
@@ -143,7 +165,21 @@ final class CopyNotificationController {
         translateButton.action = #selector(translateCopied(_:))
         actionRow.addArrangedSubview(copyButton)
         actionRow.addArrangedSubview(translateButton)
-        root.addArrangedSubview(titleLabel)
+        let heading = NSStackView()
+        heading.orientation = .horizontal
+        heading.alignment = .centerY
+        heading.addArrangedSubview(titleLabel)
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        heading.addArrangedSubview(spacer)
+        let close = NSButton(title: "", target: self, action: #selector(closeToast(_:)))
+        close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: BiscuitLocalization.string("Close"))
+        close.bezelStyle = .inline
+        close.toolTip = BiscuitLocalization.string("Close")
+        close.identifier = NSUserInterfaceItemIdentifier("copyToast.close")
+        heading.addArrangedSubview(close)
+        root.addArrangedSubview(heading)
+        heading.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         root.addArrangedSubview(actionRow)
         effect.addSubview(root)
         NSLayoutConstraint.activate([
@@ -216,6 +252,13 @@ final class CopyNotificationController {
             ? BiscuitLocalization.format("Translate (%1$@)", arguments: [shortcutLabel(1)])
             : BiscuitLocalization.string("Translate")
     }
+
+    @objc private func closeToast(_ sender: Any?) { dismiss() }
+
+#if BISCUIT_SMOKE
+    var smokeWindow: NSWindow { panel }
+    func smokeExpire() { notificationTimer?.fire() }
+#endif
 
     @objc private func copyAgain(_ sender: Any?) {
         _ = repeatCopy()

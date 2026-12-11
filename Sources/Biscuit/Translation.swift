@@ -57,6 +57,77 @@ private enum ImageTitleRequestFailure: LocalizedError {
     }
 }
 
+private enum WritingProviderFailure: LocalizedError {
+    case unavailable, disabled(String), changed
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "Apple Translation cannot perform this writing task. Select an enabled ChatGPT or Claude route; no request was sent."
+        case .disabled(let name): return "\(name) is off. Enable the selected provider before submitting; no request was sent."
+        case .changed: return "The selected provider or model changed; the request was cancelled."
+        }
+    }
+}
+
+@MainActor
+final class TranslationTransientLifetime {
+    private var timer: Timer?
+    private var deadline = Date.distantPast
+    private var remaining: TimeInterval = 0
+    private var hovered = false
+    private var dismissed = true
+    private let close: () -> Void
+
+    init(close: @escaping () -> Void) { self.close = close }
+    func start(duration: TimeInterval) {
+        cancel()
+        dismissed = false
+        remaining = duration
+        if !hovered { schedule() }
+    }
+    func setHovered(_ value: Bool) {
+        guard value != hovered else { return }
+        hovered = value
+        if value {
+            if timer != nil { remaining = max(0, deadline.timeIntervalSinceNow) }
+            timer?.invalidate(); timer = nil
+        } else if !dismissed && remaining > 0 { schedule() }
+        else if !dismissed && remaining == 0 { dismissed = true; close() }
+    }
+    func cancel() { timer?.invalidate(); timer = nil; remaining = 0; dismissed = true }
+    private func schedule() {
+        deadline = Date().addingTimeInterval(remaining)
+        timer = Timer.scheduledTimer(withTimeInterval: max(0.001, remaining), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.hovered, !self.dismissed else { return }
+                self.timer = nil; self.remaining = 0; self.dismissed = true; self.close()
+            }
+        }
+    }
+#if BISCUIT_SMOKE
+    func smokeExpire() { timer?.fire() }
+    var smokeScheduled: Bool { timer != nil }
+#endif
+}
+
+private final class TranslationHoverView: NSView {
+    var onHover: ((Bool) -> Void)?
+    override func updateTrackingAreas() {
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+        super.updateTrackingAreas()
+    }
+    override func mouseEntered(with event: NSEvent) { onHover?(true) }
+    override func mouseExited(with event: NSEvent) { onHover?(false) }
+}
+
+private final class TranslationResultWindow: NSWindow {
+    var onInteraction: (() -> Void)?
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .keyDown { onInteraction?() }
+        super.sendEvent(event)
+    }
+}
+
 @MainActor
 final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegate, NSWindowDelegate {
     private static let languages: [TranslationLanguage] = [
@@ -78,6 +149,10 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         .init(code: "tr", name: "Turkish"), .init(code: "uk", name: "Ukrainian"),
         .init(code: "vi", name: "Vietnamese")
     ]
+
+    static func supportsPortableLanguage(_ code: String) -> Bool {
+        languages.contains { $0.code == code }
+    }
 
     private let onCopied: (String) -> Void
     private let onOfferAfterCopyChanged: (Bool) -> Void
@@ -143,6 +218,10 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
     private var activeStudyNoteID: UUID?
     private var activeExplanationProvider: String?
     private var restoringDraft = false
+    private var transientChildren: [LanguageController] = []
+    private var transientLifetime: TranslationTransientLifetime?
+    private var isTransientResult = false
+    private var onTransientClose: (() -> Void)?
 
     init(
         onCopied: @escaping (String) -> Void,
@@ -153,7 +232,18 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         super.init()
     }
 
-    func show(text: String, mode: LanguageMode, savedNote: StudyNote? = nil) {
+    func show(text: String, mode: LanguageMode, savedNote: StudyNote? = nil, transientResult: Bool = false) {
+        if transientResult && mode == .translate {
+            let child = LanguageController(onCopied: onCopied, onOfferAfterCopyChanged: onOfferAfterCopyChanged)
+            child.isTransientResult = true
+            child.onTransientClose = { [weak self, weak child] in
+                guard let self, let child else { return }
+                self.transientChildren.removeAll { $0 === child }
+            }
+            transientChildren.append(child)
+            child.show(text: text, mode: mode)
+            return
+        }
         cancelActiveRequest()
         preserveCurrentDraft()
         if window == nil {
@@ -204,7 +294,9 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
                     : BiscuitLocalization.string("Ready to explain this text.")))
         BiscuitPresentation.center(window)
         guard BiscuitPresentation.show(window) else { return }
+#if !BISCUIT_SMOKE
         NSApp.activate(ignoringOtherApps: true)
+#endif
         installCopyShortcut()
     }
 
@@ -881,13 +973,17 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
     }
 
     private func buildWindow() {
-        let created = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 730),
+        let created = TranslationResultWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 730),
                                styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                backing: .buffered, defer: false)
         created.title = BiscuitLocalization.string("biscuit Translation")
         created.minSize = NSSize(width: 680, height: 590)
         created.isReleasedWhenClosed = false
         created.delegate = self
+        if isTransientResult {
+            transientLifetime = TranslationTransientLifetime { [weak created] in created?.close() }
+            created.onInteraction = { [weak self] in self?.transientLifetime?.cancel() }
+        }
 
         let root = NSStackView()
         root.orientation = .vertical
@@ -1017,7 +1113,8 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         root.addArrangedSubview(save)
         root.addArrangedSubview(status)
 
-        let content = NSView()
+        let content = TranslationHoverView()
+        content.onHover = { [weak self] inside in self?.transientLifetime?.setHovered(inside) }
         content.addSubview(root)
         NSLayoutConstraint.activate([
             root.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
@@ -1408,6 +1505,57 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         refreshSettingsTab()
     }
 
+    // Explicitly submitted writing tasks use exactly the selected language route.
+    static func requestWritingTask(text: String, instructions: String) async throws -> String {
+        try Task.checkCancellation()
+        let defaults = BiscuitPreferences.defaults
+        let provider = selectedProvider()
+        guard provider != .apple else { throw WritingProviderFailure.unavailable }
+        guard defaults.bool(forKey: provider.preferenceKey) else {
+            throw WritingProviderFailure.disabled(provider.title)
+        }
+        let native = provider.nativeProvider
+        let model = native.map { modelID(for: $0) }
+        let validate: @MainActor () throws -> Void = {
+            guard selectedProvider() == provider, defaults.bool(forKey: provider.preferenceKey),
+                  native == nil || modelID(for: native!) == model else {
+                throw WritingProviderFailure.changed
+            }
+        }
+        try validate()
+        let result: String
+        switch provider {
+        case .apple:
+            throw WritingProviderFailure.unavailable
+        case .chatgpt, .claude:
+            guard let native, let model else { throw WritingProviderFailure.changed }
+            result = try await NativeSubscription.stream(provider: native, text: text, instructions: instructions,
+                model: model, reasoningEffort: NativeReasoningEffort.selected(), onText: { _ in }, beforeRequest: validate)
+        case .chatgptWeb:
+            result = try await ChatGPTWebProvider.shared.stream(text: text, instructions: instructions,
+                onText: { _ in }, beforeRun: validate)
+        case .claudeCLI:
+            let invocation = CancellableCLIRequest()
+            let task = Task.detached(priority: .utility) {
+                try ClaudeCLI.translate(text: text, prompt: instructions, onOutput: { _ in },
+                    processStarted: { invocation.processStarted($0) }, beforeSend: {
+                        try invocation.checkNotCancelled()
+                        guard defaults.bool(forKey: provider.preferenceKey),
+                              defaults.string(forKey: "language.provider.selected") == provider.rawValue else {
+                            throw WritingProviderFailure.changed
+                        }
+                    })
+            }
+            result = try await withTaskCancellationHandler { try await task.value } onCancel: {
+                invocation.cancel()
+                task.cancel()
+            }
+        }
+        try Task.checkCancellation()
+        try validate()
+        return result
+    }
+
     func requestImageTitle(
         _ recognizedText: String,
         isStillConsented: @escaping @MainActor () -> Bool,
@@ -1585,6 +1733,7 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
                     self.activeExplanationProvider = answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? nil : provider.rawValue
                     self.setStatus(requestMode == .translate ? "Translation complete." : "Explanation complete.")
+                    self.beginTransientResult(mode: requestMode, text: answer)
                 } catch {
                     guard let self else { return }
                     let outcome: MeasurementEntry.Outcome = Task.isCancelled ? .cancelled : .failed
@@ -1643,6 +1792,7 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
                         self.activeExplanationProvider = answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             ? nil : provider.rawValue
                         self.setStatus(requestMode == .translate ? "Translation complete." : "Explanation complete.")
+                        self.beginTransientResult(mode: requestMode, text: answer)
                     }
                 } catch {
                     DispatchQueue.main.async {
@@ -1701,6 +1851,7 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
                 self.activeExplanationProvider = answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? nil : provider.rawValue
                 self.setStatus(mode == .translate ? "Translation complete." : "Explanation complete.")
+                self.beginTransientResult(mode: mode, text: answer)
             } catch {
                 guard let self else { return }
                 let outcome: MeasurementEntry.Outcome = Task.isCancelled ? .cancelled : .failed
@@ -1848,6 +1999,7 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
                 self.setStatus(mode == .learn
                     ? "On-device translation complete. Apple provides translation, not generated grammar or learning explanations. Add your own vocabulary or notes below."
                     : "On-device translation complete. The source and translation were processed by Apple Translation on this Mac.")
+                self.beginTransientResult(mode: mode, text: translated)
             case .failure(let message):
                 self.reportError(BiscuitLocalization.format("Apple Translation failed: %@. Check macOS language-model availability and try another route.", arguments: [message.localizedDescription]))
             }
@@ -2034,6 +2186,8 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
     func windowWillClose(_ notification: Notification) {
         guard let closing = notification.object as? NSWindow else { return }
         if closing === window {
+            transientLifetime?.cancel()
+            transientLifetime = nil
             preserveCurrentDraft()
             cancelActiveRequest()
             window = nil
@@ -2054,6 +2208,8 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
             reverseButton = nil
             runButton = nil
             if let copyKeyMonitor { NSEvent.removeMonitor(copyKeyMonitor); self.copyKeyMonitor = nil }
+            onTransientClose?()
+            onTransientClose = nil
         } else if closing === settingsWindow {
             settingsWindow = nil
             settingsButtons.removeAll()
@@ -2076,6 +2232,7 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
 
     }
     private func cancelActiveRequest() {
+        transientLifetime?.cancel()
         activeSubscriptionTask?.cancel()
         activeSubscriptionTask = nil
         activeStreamID = nil
@@ -2085,6 +2242,23 @@ final class LanguageController: NSObject, NSTextViewDelegate, NSTextFieldDelegat
         nativeHost?.removeFromSuperview()
         nativeHost = nil
     }
+
+    private func beginTransientResult(mode: LanguageMode, text: String) {
+        guard isTransientResult, mode == .translate, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let window, let transientLifetime else { return }
+        transientLifetime.setHovered(window.frame.contains(NSEvent.mouseLocation))
+        transientLifetime.start(duration: 8)
+    }
+
+#if BISCUIT_SMOKE
+    var smokeWindow: NSWindow? { window }
+    var smokeTransientChild: LanguageController? { transientChildren.last }
+    var smokeTransientLifetime: TranslationTransientLifetime? { transientLifetime }
+    func smokeCompleteTranslation(_ text: String) {
+        outputView?.string = text
+        beginTransientResult(mode: .translate, text: text)
+    }
+#endif
 
     private func setStatus(_ message: String) {
         statusLabel?.textColor = .secondaryLabelColor

@@ -117,6 +117,7 @@ private struct ScrollImageStitcher {
     private var bottom: Int
     private var direction: ScrollCaptureDirection?
     private var tiles: [Tile]
+    private var stickyHeader: CGImage?
     private var lastFingerprint: ScrollImageFingerprint
     private(set) var sectionCount = 1
 
@@ -145,6 +146,8 @@ private struct ScrollImageStitcher {
             return .ambiguousOverlap
         case .aligned(let candidate):
             if let direction, direction != candidate.direction { return .reversedDirection }
+            let lateHeader = candidate.direction == .up && candidate.stickyTop > 0 &&
+                stickyHeader == nil && sectionCount > 1
             let proposedTop = candidate.direction == .up ? top - candidate.distance : top
             let proposedBottom = candidate.direction == .down ? bottom + candidate.distance : bottom
             let proposedHeight = proposedBottom - proposedTop
@@ -159,10 +162,30 @@ private struct ScrollImageStitcher {
                 tileTop = bottom
                 bottom = proposedBottom
             } else {
-                let crop = CGRect(x: 0, y: 0, width: width, height: candidate.distance)
+                let header = candidate.stickyTop
+                guard header + candidate.distance <= frameHeight else { return .noOverlap }
+                if header > 0, stickyHeader == nil {
+                    if lateHeader {
+                        // The preceding newly exposed strip may have included the header before
+                        // it was recognisable as stationary. Recover that strip from the next
+                        // viewport's unobscured overlap, or reject rather than invent pixels.
+                        guard candidate.distance > header, let previous = tiles.last,
+                              candidate.distance + previous.image.height <= frameHeight else { return .noOverlap }
+                        let recovered = try Self.compactCrop(frame, rect: CGRect(
+                            x: 0, y: candidate.distance, width: width, height: previous.image.height))
+                        tiles[tiles.count - 1] = Tile(top: previous.top, image: recovered)
+                        stickyHeader = try Self.compactCrop(frame, rect: CGRect(x: 0, y: 0, width: width, height: header))
+                    } else {
+                        stickyHeader = try Self.compactCrop(tiles[0].image, rect: CGRect(x: 0, y: 0, width: width, height: header))
+                        let body = try Self.compactCrop(tiles[0].image, rect: CGRect(x: 0, y: header, width: width, height: frameHeight - header))
+                        tiles[0] = Tile(top: header, image: body)
+                    }
+                }
+                let crop = CGRect(x: 0, y: header, width: width,
+                                  height: candidate.distance - (lateHeader ? header : 0))
                 strip = try Self.compactCrop(frame, rect: crop)
                 top = proposedTop
-                tileTop = top
+                tileTop = top + (stickyHeader?.height ?? 0)
             }
             direction = candidate.direction
             tiles.append(Tile(top: tileTop, image: strip))
@@ -191,6 +214,10 @@ private struct ScrollImageStitcher {
             let logicalTop = tile.top - top
             let drawY = outputHeight - logicalTop - tile.image.height
             context.draw(tile.image, in: CGRect(x: 0, y: drawY, width: width, height: tile.image.height))
+        }
+        if let stickyHeader {
+            context.draw(stickyHeader, in: CGRect(x: 0, y: outputHeight - stickyHeader.height,
+                                                  width: width, height: stickyHeader.height))
         }
         guard let image = context.makeImage() else { throw ScrollingCaptureError.imageEncoding }
         return image
@@ -286,6 +313,7 @@ private struct ScrollFrameMatcher {
         let direction: ScrollCaptureDirection
         let distance: Int
         let score: Double
+        let stickyTop: Int
     }
 
     private struct PlaneCandidate {
@@ -305,12 +333,13 @@ private struct ScrollFrameMatcher {
         let coarseSearchStep = max(1, a.height / 128)
         let minimumCoarseOffset = max(2, a.height / 160)
         let maximumCoarseOffset = a.height * 9 / 10
+        let coarseStickyTop = stationaryTop(a, b)
         var candidates: [PlaneCandidate] = []
         for direction in [ScrollCaptureDirection.down, .up] {
             guard minimumCoarseOffset < maximumCoarseOffset else { continue }
             for offset in stride(from: minimumCoarseOffset, through: maximumCoarseOffset, by: coarseSearchStep) {
                 guard let score = score(
-                    a, b, direction: direction, offset: offset, rowStep: coarseStep, columnStep: 2
+                    a, b, direction: direction, offset: offset, rowStep: coarseStep, columnStep: 2, stickyTop: coarseStickyTop
                 ) else { continue }
                 candidates.append(PlaneCandidate(direction: direction, offset: offset, score: score))
             }
@@ -322,6 +351,7 @@ private struct ScrollFrameMatcher {
 
         let fullHeight = previous.full.height
         let scale = Double(fullHeight) / Double(a.height)
+        let fullStickyTop = stationaryTop(previous.full, current.full)
         let radius = max(2, Int(ceil(scale * Double(coarseSearchStep))) + 1)
         var refined: [Candidate] = []
         for coarse in candidates.prefix(3) where coarse.score <= bestCoarse.score + 3.0 {
@@ -333,9 +363,9 @@ private struct ScrollFrameMatcher {
                 guard let score = score(
                     previous.full, current.full,
                     direction: coarse.direction, offset: distance,
-                    rowStep: 1, columnStep: 1
+                    rowStep: 1, columnStep: 1, stickyTop: fullStickyTop
                 ) else { continue }
-                refined.append(Candidate(direction: coarse.direction, distance: distance, score: score))
+                refined.append(Candidate(direction: coarse.direction, distance: distance, score: score, stickyTop: fullStickyTop))
             }
         }
         refined.sort { $0.score < $1.score }
@@ -374,13 +404,29 @@ private struct ScrollFrameMatcher {
         return count == 0 ? .infinity : total / Double(count)
     }
 
+    private static func stationaryTop(_ a: ScrollImageFingerprint.GrayPlane, _ b: ScrollImageFingerprint.GrayPlane) -> Int {
+        var end = 0
+        var textured = 0
+        for y in 0..<(a.height / 3) {
+            var error = 0
+            for x in stride(from: 0, to: a.width, by: 2) {
+                error += abs(Int(a.bytes[y * a.width + x]) - Int(b.bytes[y * b.width + x]))
+            }
+            if Double(error) / Double((a.width + 1) / 2) > 1 { break }
+            if a.texturedRows[y] { textured += 1 }
+            end = y + 1
+        }
+        return end >= 4 && textured >= 2 ? end : 0
+    }
+
     private static func score(
         _ a: ScrollImageFingerprint.GrayPlane,
         _ b: ScrollImageFingerprint.GrayPlane,
         direction: ScrollCaptureDirection,
         offset: Int,
         rowStep: Int,
-        columnStep: Int
+        columnStep: Int,
+        stickyTop: Int
     ) -> Double? {
         let overlap = a.height - offset
         guard overlap > 0 else { return nil }
@@ -390,6 +436,7 @@ private struct ScrollFrameMatcher {
         for y in stride(from: 0, to: overlap, by: rowStep) {
             let aY = direction == .down ? y + offset : y
             let bY = direction == .down ? y : y + offset
+            if aY < stickyTop || bY < stickyTop { continue }
             guard a.texturedRows[aY] || b.texturedRows[bY] else { continue }
             var rowError = 0
             var count = 0
@@ -400,14 +447,16 @@ private struct ScrollFrameMatcher {
                 count += 1
             }
             let normalized = Double(rowError) / Double(max(1, count))
-            error += normalized
             textured += 1
-            if normalized <= 22 { closeMatches += 1 }
+            if normalized <= 22 {
+                closeMatches += 1
+                error += normalized
+            }
         }
         guard textured >= 4 else { return nil }
         let coverage = Double(closeMatches) / Double(textured)
-        guard coverage >= 0.32 else { return nil }
-        let averageError = error / Double(textured)
+        guard coverage >= 0.55 else { return nil }
+        let averageError = error / Double(closeMatches)
         let overlapPenalty = Double(offset) / Double(a.height) * 4
         return averageError + overlapPenalty + (1 - coverage) * 14
     }
@@ -431,6 +480,16 @@ final class CaptureScrollingSession {
     private var finishTask: Task<Void, Never>?
     private var capturePending = false
     private var lastEventTimestamp: TimeInterval = -1
+    private var limitReached = false
+    #if BISCUIT_SMOKE
+    var smokeDisableMonitors = false
+    var smokeWindow: NSWindow? { hud?.smokeWindow }
+    func smokePressStart() { hud?.smokePressStart() }
+    func smokePressDone() { hud?.smokePressDone() }
+    func smokePressCancel() { hud?.smokePressCancel() }
+    func smokeRequestFrame() { requestCapture() }
+    var smokeSections: Int { sequence.sectionCount }
+    #endif
     private var lastCaptureRequest = 0.0
 
     init(
@@ -466,6 +525,9 @@ final class CaptureScrollingSession {
     }
 
     private func installScrollMonitors() {
+        #if BISCUIT_SMOKE
+        if smokeDisableMonitors { return }
+        #endif
         guard globalMonitor == nil, localMonitor == nil else { return }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             let timestamp = event.timestamp
@@ -507,6 +569,7 @@ final class CaptureScrollingSession {
 
     private func requestCapture() {
         guard state == .collecting else { return }
+        guard !limitReached else { return }
         guard captureTask == nil else {
             capturePending = true
             return
@@ -558,6 +621,9 @@ final class CaptureScrollingSession {
                     break
                 }
             }
+        } catch ScrollingCaptureError.imageTooLarge {
+            limitReached = true
+            hud?.showCollecting(message: BiscuitLocalization.string("Maximum length reached. Choose Done."), sections: sequence.sectionCount)
         } catch {
             fail(error)
         }
@@ -581,7 +647,7 @@ final class CaptureScrollingSession {
         if let captureTask { await captureTask.value }
         guard state == .finishing else { return }
         // Take one final selected-area frame so the final scroll position is never omitted.
-        await captureAndAppend()
+        if !limitReached { await captureAndAppend() }
         guard state == .finishing else { return }
         do {
             let currentSequence = sequence
@@ -662,6 +728,12 @@ private final class ScrollingCaptureHUD {
     var onCancel: (() -> Void)?
 
     var windowNumber: Int { panel.windowNumber }
+    #if BISCUIT_SMOKE
+    var smokeWindow: NSWindow { panel }
+    func smokePressStart() { startButton.performClick(nil) }
+    func smokePressDone() { doneButton.performClick(nil) }
+    func smokePressCancel() { cancelButton.performClick(nil) }
+    #endif
 
     init(selection: CGRect) {
         let size = NSSize(width: 640, height: 104)

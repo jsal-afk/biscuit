@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 @MainActor
 final class BiscuitSettingsWindowController: NSObject {
@@ -15,6 +16,9 @@ final class BiscuitSettingsWindowController: NSObject {
     private var scrollHeightConstraint: NSLayoutConstraint!
     private var pages: [NSView] = []
     private var shortcutRecorders: [Int: ShortcutRecorder] = [:]
+    private let linkFolder = NSButton(), syncFolder = NSButton()
+    private let sharedConflict = NSStackView()
+    private let sharedStatus = NSTextField(wrappingLabelWithString: "")
     private var currentPage = 0
     let window: NSWindow
 
@@ -58,6 +62,7 @@ final class BiscuitSettingsWindowController: NSObject {
         root.addArrangedSubview(scrollView)
 
         statusLabel = NSTextField(wrappingLabelWithString: "")
+        statusLabel.identifier = .init("settings.shortcutStatus")
         statusLabel.font = .systemFont(ofSize: 11)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.maximumNumberOfLines = 0
@@ -94,12 +99,25 @@ final class BiscuitSettingsWindowController: NSObject {
         }
     }
 
+    func refreshShortcutRecorders() {
+        guard let owner else { return }
+        for (index, recorder) in shortcutRecorders {
+            let (code, modifiers) = owner.settingsShortcut(index)
+            recorder.setShortcut(code: code, modifiers: modifiers)
+        }
+    }
+
     private func makeCapturePage() -> NSStackView {
-        let labels = ["Capture & Copy Image", "Image history", "Copy shortcut", "Translate shortcut", "Scrolling image shortcut", "Recognition language", "Notification duration"]
+        let labels = ["Capture & Copy Image", "Capture Menu", "Image history", "Copy shortcut", "Translate shortcut", "Scrolling image shortcut", "Recognition language", "Notification duration"]
         let labelWidth = labelColumnWidth(for: labels)
         let page = pageStack()
         page.addArrangedSubview(shortcutRow(index: 4, label: "Capture & Copy Image", labelColumnWidth: labelWidth))
         page.addArrangedSubview(shortcutRow(index: 5, label: "Scrolling image shortcut", labelColumnWidth: labelWidth))
+        page.addArrangedSubview(shortcutRow(index: 10, label: "Capture Menu", labelColumnWidth: labelWidth))
+        let shortcuts = NSButton(title: BiscuitLocalization.string("Keyboard Settings…"), target: self, action: #selector(openKeyboardSettings))
+        let recheck = NSButton(title: BiscuitLocalization.string("Recheck"), target: self, action: #selector(recheckShortcuts))
+        let conflictActions = NSStackView(views: [shortcuts, recheck])
+        page.addArrangedSubview(formRow("", content: controlGroup(conflictActions, info("For ⌘⇧3, open Keyboard › Keyboard Shortcuts › Screenshots and turn off the matching macOS shortcut. Re-enable it there to restore it. Biscuit never changes system shortcuts.")), labelColumnWidth: labelWidth))
 
         let corner = NSButton(checkboxWithTitle: BiscuitLocalization.string("Keep captured images in the screen corner"), target: self, action: #selector(cornerThumbnailsChanged(_:)))
         corner.state = capture.cornerThumbnailsEnabled ? .on : .off
@@ -180,9 +198,10 @@ final class BiscuitSettingsWindowController: NSObject {
     }
 
     private func makeTodosPage() -> NSStackView {
-        let labelWidth = labelColumnWidth(for: ["Todo shortcut"])
+        let labelWidth = labelColumnWidth(for: ["Todo shortcut", "Quick Memo"])
         let page = pageStack()
         page.addArrangedSubview(shortcutRow(index: 3, label: "Todo shortcut", labelColumnWidth: labelWidth))
+        page.addArrangedSubview(shortcutRow(index: 6, label: "Quick Memo", labelColumnWidth: labelWidth))
         let edge = NSButton(checkboxWithTitle: BiscuitLocalization.string("Show when the pointer rests on the right edge of the screen"), target: self, action: #selector(edgeTriggerChanged(_:)))
         edge.state = BiscuitPreferences.defaults.bool(forKey: TodoController.edgeEnabledPreferenceKey) ? .on : .off
         page.addArrangedSubview(formRow("", content: controlGroup(edge, info("Tasks are saved only on this Mac. Press the shortcut again, press Esc, or click elsewhere to tuck the panel away. Starred tasks stay at the top; right-click a task to delete it.")), labelColumnWidth: labelWidth))
@@ -190,7 +209,8 @@ final class BiscuitSettingsWindowController: NSObject {
     }
 
     private func makeGeneralPage() -> NSStackView {
-        let labels = ["License", "Interface language", "Version", "Updates", "Diagnostics"]
+        let labels = ["License", "Interface language", "Version", "Updates", "Diagnostics", "Clipboard History", "Portable Settings",
+                      "Proofread Selection", "Arrange Window", "Lock & Keep Awake"]
         let labelWidth = labelColumnWidth(for: labels)
         let page = pageStack()
         page.addArrangedSubview(formRow("License", content: info("Free and MIT-licensed. Local text and image history is unlimited; no paid unlock is required."), labelColumnWidth: labelWidth))
@@ -214,6 +234,34 @@ final class BiscuitSettingsWindowController: NSObject {
         ))
 
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? BiscuitLocalization.string("Unknown")
+
+        let clipboard = NSButton(checkboxWithTitle: BiscuitLocalization.string("Save new clipboard items on this Mac"),
+                                 target: self, action: #selector(clipboardMonitoringChanged(_:)))
+        clipboard.state = BiscuitPreferences.defaults.bool(forKey: ClipboardHistoryController.enabledKey) ? .on : .off
+        page.addArrangedSubview(formRow("Clipboard History", content: controlGroup(clipboard,
+            info("Off by default. Includes saved Biscuit results and captures, then new text, images and file references. Never imports the pre-enable clipboard. Known private formats, password managers and secure input are excluded; other secrets may not be recognizable.")), labelColumnWidth: labelWidth))
+        page.addArrangedSubview(shortcutRow(index: 9, label: "Clipboard History", labelColumnWidth: labelWidth))
+        page.addArrangedSubview(shortcutRow(index: 7, label: "Proofread Selection", labelColumnWidth: labelWidth))
+        page.addArrangedSubview(shortcutRow(index: 11, label: "Arrange Window", labelColumnWidth: labelWidth))
+        page.addArrangedSubview(shortcutRow(index: 8, label: "Lock & Keep Awake", labelColumnWidth: labelWidth))
+        let portable = NSStackView(views: [
+            NSButton(title: BiscuitLocalization.string("Export Settings…"), target: self, action: #selector(exportSettings)),
+            NSButton(title: BiscuitLocalization.string("Import Settings…"), target: self, action: #selector(importSettings))
+        ])
+        page.addArrangedSubview(formRow("Portable Settings", content: controlGroup(portable,
+            info("Move shortcuts, language choices and other local preferences between Macs. Does not transfer accounts, consent, clipboard history, tasks, memos, or images.")), labelColumnWidth: labelWidth))
+        linkFolder.title = BiscuitLocalization.string("Link Shared Folder…"); linkFolder.target = self; linkFolder.action = #selector(changeSharedFolder); linkFolder.bezelStyle = .rounded
+        syncFolder.title = BiscuitLocalization.string("Sync Now"); syncFolder.target = self; syncFolder.action = #selector(syncSharedFolder); syncFolder.bezelStyle = .rounded
+        let linkActions = NSStackView(views: [linkFolder, syncFolder])
+        for (label, selector) in [("Use This Mac", #selector(useLocalSettings)), ("Use Shared Copy", #selector(useRemoteSettings))] {
+            sharedConflict.addArrangedSubview(NSButton(title: BiscuitLocalization.string(label), target: self, action: selector))
+        }
+        sharedStatus.font = .systemFont(ofSize: 11); sharedStatus.textColor = .secondaryLabelColor
+        sharedStatus.preferredMaxLayoutWidth = max(180, pageWidth - labelWidth - 40)
+        page.addArrangedSubview(formRow("Shared Settings", content: controlGroup(linkActions, sharedConflict, sharedStatus,
+            info("Optional: choose the same shared folder on both Macs. Only portable settings are synchronized. No account, clipboard records, consent or lock options are shared.")), labelColumnWidth: labelWidth))
+        owner?.sharedSettings.changed = { [weak self] in self?.updateSharedFolder() }
+        updateSharedFolder()
         page.addArrangedSubview(formRow("Version", content: NSTextField(labelWithString: version), labelColumnWidth: labelWidth))
 
         let login = NSButton(checkboxWithTitle: BiscuitLocalization.string("Launch at login"), target: self, action: #selector(loginAtLaunchChanged(_:)))
@@ -319,6 +367,7 @@ final class BiscuitSettingsWindowController: NSObject {
         }, onChange: { [weak self] code, modifiers in
             self?.owner?.saveSettingsShortcut(index, code: code, modifiers: modifiers)
         })
+        recorder.identifier = .init("settings.shortcut.\(index)")
         recorder.widthAnchor.constraint(equalToConstant: 155).isActive = true
         shortcutRecorders[index] = recorder
         let reset = NSButton(title: BiscuitLocalization.string("Default"), target: self, action: #selector(resetShortcut(_:)))
@@ -458,6 +507,94 @@ final class BiscuitSettingsWindowController: NSObject {
         showStatus(BiscuitLocalization.string("Interface language preference saved. Restart Biscuit to apply it."))
     }
 
+    @objc private func clipboardMonitoringChanged(_ sender: NSButton) {
+        owner?.clipboardMonitoringChanged(sender.state == .on)
+    }
+
+    @objc private func openKeyboardSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension"),
+              NSWorkspace.shared.open(url) else { showStatus(BiscuitLocalization.string("Open System Settings › Keyboard › Keyboard Shortcuts › Screenshots.")); return }
+    }
+    @objc private func recheckShortcuts() { owner?.recheckSystemShortcuts() }
+
+    private func updateSharedFolder() {
+        guard let shared = owner?.sharedSettings else { return }
+        linkFolder.title = BiscuitLocalization.string(shared.isLinked ? "Unlink Folder" : "Link Shared Folder…")
+        syncFolder.isEnabled = shared.isLinked
+        sharedConflict.isHidden = !shared.conflict
+        sharedStatus.stringValue = shared.message.isEmpty ? BiscuitLocalization.string(shared.isLinked ? "Shared folder linked." : "Off on this Mac.") : shared.message
+    }
+    @objc private func changeSharedFolder() {
+        guard let shared = owner?.sharedSettings, window.attachedSheet == nil else { return }
+        if shared.isLinked { shared.disconnect(); return }
+        let panel = NSOpenPanel(); panel.canChooseFiles = false; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
+        panel.prompt = BiscuitLocalization.string("Choose Folder")
+        BiscuitPresentation.beginSheet(panel, for: window) { [weak self] result in
+            guard result == .OK, let folder = panel.url else { return }
+            self?.connectSharedFolder(folder)
+        }
+    }
+    private func connectSharedFolder(_ folder: URL, accepting: Data? = nil) {
+        guard let shared = owner?.sharedSettings else { return }
+        Task { @MainActor [weak self] in
+            do {
+                guard let existing = try await shared.connect(to: folder, accepting: accepting),
+                      let self, self.window.isVisible, self.window.attachedSheet == nil else { return }
+                let alert = NSAlert()
+                alert.messageText = BiscuitLocalization.string("Use this folder’s settings?")
+                alert.informativeText = BiscuitLocalization.string("The shared file replaces portable choices on this Mac. Accounts, consent and local history stay unchanged.")
+                alert.addButton(withTitle: BiscuitLocalization.string("Cancel"))
+                alert.addButton(withTitle: BiscuitLocalization.string("Use Shared Copy"))
+                BiscuitPresentation.beginSheet(alert, for: self.window) { [weak self] choice in
+                    if choice == .alertSecondButtonReturn { self?.connectSharedFolder(folder, accepting: existing) }
+                }
+            } catch { self?.showStatus(BiscuitLocalization.string("Could not link this folder. Check its availability and settings file.")) }
+        }
+    }
+    @objc private func syncSharedFolder() { Task { await owner?.sharedSettings.sync() } }
+    @objc private func useLocalSettings() { Task { await owner?.sharedSettings.sync(.useThisMac) } }
+    @objc private func useRemoteSettings() { Task { await owner?.sharedSettings.sync(.useShared) } }
+
+    @objc private func exportSettings() {
+        guard window.attachedSheet == nil else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "biscuit-settings.json"
+        panel.allowedContentTypes = [.json]
+        BiscuitPresentation.beginSheet(panel, for: window) { [weak self] result in
+            guard result == .OK, let self, let url = panel.url else { return }
+            do {
+                try PortableSettings(defaults: BiscuitPreferences.defaults).write(to: url)
+                self.showStatus(BiscuitLocalization.string("Settings exported."))
+            } catch { self.showStatus(BiscuitLocalization.string("Could not export settings.")) }
+        }
+    }
+
+    @objc private func importSettings() {
+        guard window.attachedSheet == nil else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        BiscuitPresentation.beginSheet(panel, for: window) { [weak self] result in
+            guard result == .OK, let self, let url = panel.url else { return }
+            do { self.confirmImport(try PortableSettings.read(from: url)) }
+            catch { self.showStatus(BiscuitLocalization.string("Could not read a supported Biscuit settings file. No preferences were changed.")) }
+        }
+    }
+
+    private func confirmImport(_ settings: PortableSettings) {
+        let alert = NSAlert()
+        alert.messageText = BiscuitLocalization.string("Replace portable preferences?")
+        alert.informativeText = BiscuitLocalization.string("This replaces your shortcuts and portable choices. Your accounts, provider consent, clipboard monitoring and saved items are unchanged.")
+        alert.addButton(withTitle: BiscuitLocalization.string("Cancel"))
+        alert.addButton(withTitle: BiscuitLocalization.string("Import"))
+        BiscuitLocalization.applyInterfaceDirection(to: alert)
+        BiscuitPresentation.beginSheet(alert, for: window) { [weak self] result in
+            guard result == .alertSecondButtonReturn, let self else { return }
+            settings.apply(to: BiscuitPreferences.defaults)
+            self.owner?.portableSettingsImported()
+            self.refreshShortcutRecorders()
+            self.showStatus(BiscuitLocalization.string("Settings imported. Close and reopen Settings to refresh the controls, and restart Biscuit to apply the interface language."))
+        }
+    }
 
     @objc private func openMeasurementLogs(_ sender: Any?) {
         MeasurementLogger.revealLogFolder()

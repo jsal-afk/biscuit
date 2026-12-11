@@ -114,6 +114,30 @@ public enum TodoStoreError: LocalizedError {
         return removedCount
     }
 
+    func applyProposals(_ proposals: [ValidatedTodoProposal], snapshot: [TodoItem]) throws {
+        guard items == snapshot else { throw TodoProposalError.stale }
+        var updated = items
+        for proposal in proposals {
+            switch proposal.operation {
+            case .add:
+                guard let text = proposal.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw TodoProposalError.invalid }
+                updated.append(TodoItem(text: text, dueDate: proposal.dueDate))
+            case .setDueDate, .setCompleted:
+                guard let target = proposal.target, let index = updated.firstIndex(where: { $0.id == target.id }) else { throw TodoProposalError.invalid }
+                let before = updated[index]
+                if proposal.operation == .setDueDate { updated[index].dueDate = proposal.dueDate }
+                else if let completed = proposal.completed { updated[index].isCompleted = completed }
+                else { throw TodoProposalError.invalid }
+                if updated[index] != before { updated[index].updatedAt = Date() }
+            }
+        }
+        guard Self.valid(updated) else { throw TodoProposalError.invalid }
+        updated = Self.sorted(updated)
+        guard updated != items else { return }
+        try persist(updated)
+        items = updated
+    }
+
 
     private func update(_ id: UUID, change: (inout TodoItem) -> Bool) throws {
         guard let index = items.firstIndex(where: { $0.id == id }) else { throw TodoStoreError.itemUnavailable }
@@ -223,6 +247,52 @@ private final class NonActivatingTodoPanel: NSPanel {
     public private(set) var store: TodoStore?
     private var startupError: Error?
     private var panel: NonActivatingTodoPanel?
+    private var proposalController: TodoProposalController?
+    private let memoController = QuickMemoController()
+    private var todoViews: [NSView] = []
+    private var memoView: NSView?
+    private var proposalView: NSView?
+    private var tabs: NSSegmentedControl?
+    private var searchField: NSSearchField?
+    private var memoSelected = false
+
+    @discardableResult public func flush() -> Bool { memoController.flush() }
+
+    public func toggleMemo() {
+        if panel?.isVisible == true && memoSelected { hidePanel(); return }
+        if panel == nil { buildPanel() }
+        selectTab(memo: true)
+        if panel?.isVisible != true { showPanel(near: NSEvent.mouseLocation, openedByEdge: false) }
+    }
+
+    @objc private func changeTab(_ sender: NSSegmentedControl) {
+        guard memoController.flush() else { sender.selectedSegment = memoSelected ? 1 : 0; return }
+        selectTab(memo: sender.selectedSegment == 1)
+    }
+
+    private func selectTab(memo: Bool) {
+        memoSelected = memo
+        panel?.title = BiscuitLocalization.string(memo ? "Quick Memo" : "Todos")
+        tabs?.selectedSegment = memo ? 1 : 0
+        for view in todoViews { view.isHidden = memo }
+        escapePermissionButton?.isHidden = memo || !needsAccessibilityPermission
+        memoView?.isHidden = !memo
+        proposalView?.isHidden = true
+        proposalController?.cancelRequest()
+        if memo {
+            memoController.setSearch(searchField?.stringValue ?? "")
+            if panel?.isVisible == true { memoController.focusComposer() }
+        } else {
+            refreshRows()
+            if panel?.isVisible == true { panel?.makeFirstResponder(addField) }
+        }
+    }
+
+    @objc private func searchChanged(_ sender: NSSearchField) {
+        if memoSelected { memoController.setSearch(sender.stringValue) }
+        else { refreshRows() }
+    }
+
     private var rowStack: NSStackView?
     private var scrollView: NSScrollView?
     private var addField: NSTextField?
@@ -268,13 +338,17 @@ private final class NonActivatingTodoPanel: NSPanel {
 
     public func toggle() {
         if let panel, panel.isVisible {
-            hidePanel()
+            if memoSelected { selectTab(memo: false) } else { hidePanel() }
         } else {
+            if panel == nil { buildPanel() }
+            selectTab(memo: false)
             showPanel(near: NSEvent.mouseLocation, openedByEdge: false)
         }
     }
 
     private func hidePanel() {
+        guard memoController.flush() else { return }
+        proposalController?.cancelRequest()
         panel?.orderOut(nil)
         edgeOpenedPanel = false
         removeDismissMonitors()
@@ -389,7 +463,11 @@ private final class NonActivatingTodoPanel: NSPanel {
         BiscuitPresentation.setFrame(frame, for: panel, display: true)
         refreshRows()
         edgeOpenedPanel = openedByEdge
-        guard BiscuitPresentation.show(panel, key: false) else { return }
+        guard BiscuitPresentation.show(panel, key: !openedByEdge) else { return }
+        if !openedByEdge {
+            if memoSelected { memoController.focusComposer() }
+            else { panel.makeFirstResponder(addField) }
+        }
         installDismissMonitors()
         updateMonitoringMessage()
     }
@@ -483,11 +561,25 @@ private final class NonActivatingTodoPanel: NSPanel {
         more.identifier = NSUserInterfaceItemIdentifier("todo.more")
         more.toolTip = BiscuitLocalization.string("More")
         more.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        let tabs = NSSegmentedControl(labels: [BiscuitLocalization.string("Todos"), BiscuitLocalization.string("Memo")], trackingMode: .selectOne, target: self, action: #selector(changeTab(_:)))
+        tabs.selectedSegment = 0
+        tabs.identifier = NSUserInterfaceItemIdentifier("edge.tabs")
+        self.tabs = tabs
+        header.addArrangedSubview(tabs)
         header.addArrangedSubview(keepOnTop)
         header.addArrangedSubview(more)
         root.addArrangedSubview(header)
         header.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         updateKeepOnTopButton()
+        let search = NSSearchField()
+        search.placeholderString = BiscuitLocalization.string("Search")
+        search.target = self; search.action = #selector(searchChanged(_:))
+        search.sendsSearchStringImmediately = true
+        search.identifier = NSUserInterfaceItemIdentifier("edge.search")
+        searchField = search
+        root.addArrangedSubview(search)
+        search.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+
 
         if store != nil {
             let entry = NSStackView()
@@ -512,6 +604,7 @@ private final class NonActivatingTodoPanel: NSPanel {
             let clearCompleted = NSButton(title: BiscuitLocalization.string("Clear Completed"), target: self, action: #selector(clearCompleted(_:)))
             listActions.addArrangedSubview(showCompleted)
             listActions.addArrangedSubview(clearCompleted)
+            listActions.addArrangedSubview(NSButton(title: BiscuitLocalization.string("Propose…"), target: self, action: #selector(showProposal)))
             let status = NSTextField(wrappingLabelWithString: BiscuitLocalization.string("Starred items stay at the top."))
             status.font = .systemFont(ofSize: 11)
             status.textColor = .secondaryLabelColor
@@ -543,7 +636,17 @@ private final class NonActivatingTodoPanel: NSPanel {
             rowStack = list
             scrollView = scroll
 
-            for view in [entry, listActions, status, allowEscape, scroll] {
+            let proposal = TodoProposalController(store: store!) { [weak self] in self?.refreshRows() }
+            proposalController = proposal
+            let proposalContent = proposal.makeView()
+            proposalContent.isHidden = true
+            proposalView = proposalContent
+            memoController.todoStore = store
+            let memoContent = memoController.embedded(in: created)
+            memoContent.isHidden = true
+            memoView = memoContent
+            todoViews = [listActions, status, allowEscape, scroll, entry]
+            for view in [listActions, status, allowEscape, scroll, entry, proposalContent, memoContent] {
                 root.addArrangedSubview(view)
                 view.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
             }
@@ -573,13 +676,22 @@ private final class NonActivatingTodoPanel: NSPanel {
         panel = created
     }
 
+    @objc private func showProposal() {
+        guard let proposalView else { return }
+        proposalView.isHidden.toggle()
+        scrollView?.isHidden = !proposalView.isHidden
+        addField?.superview?.isHidden = !proposalView.isHidden
+        if proposalView.isHidden { proposalController?.cancelRequest() }
+    }
+
     private func refreshRows() {
         guard let store, let list = rowStack else { return }
         for view in list.arrangedSubviews {
             list.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
-        let visibleItems = store.items.filter { showsCompleted || !$0.isCompleted }
+        let query = searchField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let visibleItems = store.items.filter { (showsCompleted || !$0.isCompleted) && (query.isEmpty || $0.text.localizedStandardContains(query)) }
         if visibleItems.isEmpty {
             let message = store.items.isEmpty
                 ? BiscuitLocalization.string("Add a task above. Star important items, set an optional date, and mark work complete when done.")
@@ -763,7 +875,7 @@ private final class NonActivatingTodoPanel: NSPanel {
         statusLabel.textColor = globalMonitoringUnavailable || globalEscapeUnavailable || (!isKeepOnTopEnabled && globalClickUnavailable)
             ? .systemOrange
             : .secondaryLabelColor
-        escapePermissionButton?.isHidden = !needsAccessibilityPermission
+        escapePermissionButton?.isHidden = memoSelected || !needsAccessibilityPermission
     }
     private func installDismissMonitors() {
         guard panel?.isVisible == true, globalClickMonitor == nil,
@@ -840,7 +952,7 @@ private final class NonActivatingTodoPanel: NSPanel {
     public func windowDidResignKey(_ notification: Notification) {
         guard let panel, panel.isVisible,
               let resignedWindow = notification.object as? NSWindow, resignedWindow === panel,
-              !isShowingMoreMenu,
+              !isShowingMoreMenu, panel.attachedSheet == nil,
               Self.shouldHideAfterKeyLoss(
                 keepOnTop: isKeepOnTopEnabled,
                 keyWindowIsPanel: NSApp.keyWindow === panel
@@ -848,8 +960,11 @@ private final class NonActivatingTodoPanel: NSPanel {
         hidePanel()
     }
 
+    public func windowShouldClose(_ sender: NSWindow) -> Bool { memoController.flush() }
+
     public func windowWillClose(_ notification: Notification) {
         guard let panel, let closedWindow = notification.object as? NSWindow, closedWindow === panel else { return }
+        proposalController?.cancelRequest()
         edgeOpenedPanel = false
         removeDismissMonitors()
     }

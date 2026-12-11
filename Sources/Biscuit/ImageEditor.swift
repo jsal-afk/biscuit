@@ -13,6 +13,7 @@ public enum ImageEditorTool: String, CaseIterable, Codable {
     case ellipse
     case text
     case highlight
+    case pen
     case redaction
     case pixelation
 }
@@ -34,8 +35,27 @@ public enum ImageEditorAnnotationKind: String, Codable, CaseIterable {
     case ellipse
     case text
     case highlight
+    case pen
     case redaction
     case pixelation
+}
+
+enum ImageEditorTextStyle: String, CaseIterable, Codable {
+    case standard, mono, box, rounded, monoBox, roundedBox, outlined
+
+    var title: String {
+        switch self {
+        case .standard: return "Standard"
+        case .mono: return "Mono"
+        case .box: return "Box"
+        case .rounded: return "Rounded"
+        case .monoBox: return "Mono Box"
+        case .roundedBox: return "Rounded Box"
+        case .outlined: return "Outlined"
+        }
+    }
+
+    var hasBox: Bool { self == .box || self == .monoBox || self == .roundedBox }
 }
 
 public struct ImageEditorRect: Equatable, Codable {
@@ -68,6 +88,9 @@ public struct ImageEditorAnnotation: Codable, Identifiable, Equatable {
     public var colorHex: String
     public var lineWidth: Double
     public var fontSize: Double
+    public var bold: Bool?
+    public var italic: Bool?
+    var textStyle: ImageEditorTextStyle?
 
     public init(
         id: UUID = UUID(),
@@ -78,7 +101,9 @@ public struct ImageEditorAnnotation: Codable, Identifiable, Equatable {
         text: String = "",
         colorHex: String = "#E53935",
         lineWidth: Double = 0.004,
-        fontSize: Double = 0.04
+        fontSize: Double = 0.04,
+        bold: Bool? = nil,
+        italic: Bool? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -89,10 +114,12 @@ public struct ImageEditorAnnotation: Codable, Identifiable, Equatable {
         self.colorHex = colorHex
         self.lineWidth = lineWidth
         self.fontSize = fontSize
+        self.bold = bold
+        self.italic = italic
     }
 
     public var bounds: ImageEditorRect {
-        if kind == .highlight, let first = points.first {
+        if (kind == .highlight || kind == .pen), let first = points.first {
             let minX = points.reduce(first.x) { min($0, $1.x) }
             let maxX = points.reduce(first.x) { max($0, $1.x) }
             let minY = points.reduce(first.y) { min($0, $1.y) }
@@ -412,14 +439,30 @@ public enum ImageEditorRenderer {
     }
 
     private static func attributedText(for annotation: ImageEditorAnnotation, fontSize: CGFloat, color: NSColor) -> NSAttributedString {
-        let font = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
+        let style = annotation.textStyle ?? .standard
+        let weight: NSFont.Weight = annotation.bold == false ? .regular : .semibold
+        var font: NSFont
+        if style == .mono || style == .monoBox {
+            font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: weight)
+        } else if style == .rounded || style == .roundedBox,
+                  let descriptor = NSFont.systemFont(ofSize: fontSize, weight: weight).fontDescriptor.withDesign(.rounded) {
+            font = NSFont(descriptor: descriptor, size: fontSize) ?? NSFont.systemFont(ofSize: fontSize, weight: weight)
+        } else {
+            font = NSFont.systemFont(ofSize: fontSize, weight: weight)
+        }
+        if annotation.italic == true { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byWordWrapping
-        return NSAttributedString(string: annotation.text, attributes: [
+        var attributes: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: color,
+            .foregroundColor: style.hasBox ? NSColor.white : color,
             .paragraphStyle: paragraph
-        ])
+        ]
+        if style == .outlined {
+            attributes[.strokeColor] = color
+            attributes[.strokeWidth] = 3.0
+        }
+        return NSAttributedString(string: annotation.text, attributes: attributes)
     }
 
 
@@ -632,19 +675,24 @@ public enum ImageEditorRenderer {
                 color: color
             )
             let textInsets = layout?.insets ?? NSSize(width: 3, height: 2)
+            if (annotation.textStyle ?? .standard).hasBox {
+                color.setFill()
+                let radius: CGFloat = annotation.textStyle == .roundedBox ? min(rect.height / 4, 8 * scale / min(sourceSize.width, sourceSize.height)) : 0
+                NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            }
             drawText(
                 attributed, in: rect, bounds: bounds, insets: textInsets,
                 sourceSize: sourceSize, imageRect: imageRect, flipped: flipped, textContext: textContext
             )
-        case .highlight:
+        case .highlight, .pen:
             guard !annotation.points.isEmpty else { return }
             let path = NSBezierPath()
             for (index, pointValue) in annotation.points.enumerated() {
                 let p = point(pointValue, in: imageRect, flipped: flipped)
                 if index == 0 { path.move(to: p) } else { path.line(to: p) }
             }
-            color.withAlphaComponent(0.42).setStroke()
-            path.lineWidth = max(8, strokeWidth)
+            color.withAlphaComponent(annotation.kind == .highlight ? 0.42 : 1).setStroke()
+            path.lineWidth = annotation.kind == .highlight ? max(8, strokeWidth) : strokeWidth
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
             path.stroke()
@@ -727,11 +775,15 @@ final class ImageEditorCanvasView: NSView {
     var selectedColor = "#E53935"
     var lineWidth = 0.004
     var fontSize = 0.04
+    var textBold = true
+    var textItalic = false
+    var textStyle: ImageEditorTextStyle = .standard
     var textValue = BiscuitLocalization.string("Text")
     var zoom = 1.0 { didSet { updateZoom() } }
     var isInteractionEnabled = true
     var onDocumentChanged: (([ImageEditorAnnotation]) -> Void)?
     var onCropChanged: ((ImageEditorRect?) -> Void)?
+    var onSelectionChanged: ((ImageEditorAnnotation?) -> Void)?
     var onCropDraftChanged: (() -> Void)?
     private let imageInset: CGFloat = 12
 
@@ -841,7 +893,11 @@ final class ImageEditorCanvasView: NSView {
         needsDisplay = true
     }
 
-    func setSelected(_ id: UUID?) { selectedID = id; needsDisplay = true }
+    func setSelected(_ id: UUID?) {
+        selectedID = id
+        onSelectionChanged?(annotations.first(where: { $0.id == id }))
+        needsDisplay = true
+    }
     func updateSelectedText(_ value: String) {
         guard isInteractionEnabled else { return }
         guard let selectedID, let index = annotations.firstIndex(where: { $0.id == selectedID }),
@@ -851,12 +907,15 @@ final class ImageEditorCanvasView: NSView {
         needsDisplay = true
     }
 
-    func updateSelectedStyle(colorHex: String? = nil, lineWidth: Double? = nil, fontSize: Double? = nil) {
+    func updateSelectedStyle(colorHex: String? = nil, lineWidth: Double? = nil, fontSize: Double? = nil, bold: Bool? = nil, italic: Bool? = nil, textStyle: ImageEditorTextStyle? = nil) {
         guard isInteractionEnabled else { return }
         guard let selectedID, let index = annotations.firstIndex(where: { $0.id == selectedID }) else { return }
         if let colorHex { annotations[index].colorHex = colorHex }
         if let lineWidth { annotations[index].lineWidth = lineWidth }
         if let fontSize, annotations[index].kind == .text { annotations[index].fontSize = fontSize }
+        if let bold, annotations[index].kind == .text { annotations[index].bold = bold }
+        if let italic, annotations[index].kind == .text { annotations[index].italic = italic }
+        if let textStyle, annotations[index].kind == .text { annotations[index].textStyle = textStyle }
         onDocumentChanged?(annotations)
         needsDisplay = true
     }
@@ -890,7 +949,7 @@ final class ImageEditorCanvasView: NSView {
         if let selectedID, let annotation = annotations.first(where: { $0.id == selectedID }) {
             drawSelection(for: annotation)
         }
-        if let dragStart, let dragCurrent, dragMode == .drawing, tool != .highlight, tool != .crop {
+        if let dragStart, let dragCurrent, dragMode == .drawing, tool != .highlight, tool != .pen, tool != .crop {
             let preview = makeAnnotation(from: dragStart, to: dragCurrent, points: freehandPoints,
                                          id: previewAnnotationID ?? UUID())
             ImageEditorRenderer.draw(preview, in: imageRect, flipped: true, sourceSize: sourceSize,
@@ -900,7 +959,7 @@ final class ImageEditorCanvasView: NSView {
                 NSBezierPath(rect: canvasRect(preview)).fill()
             }
             drawSelection(for: preview)
-        } else if let dragStart, dragMode == .drawing, tool == .highlight, !freehandPoints.isEmpty {
+        } else if let dragStart, dragMode == .drawing, (tool == .highlight || tool == .pen), !freehandPoints.isEmpty {
             let preview = makeAnnotation(from: dragStart, to: dragStart, points: freehandPoints,
                                          id: previewAnnotationID ?? UUID())
             ImageEditorRenderer.draw(preview, in: imageRect, flipped: true, sourceSize: sourceSize,
@@ -954,6 +1013,7 @@ final class ImageEditorCanvasView: NSView {
                 dragStart = nil
                 dragCurrent = nil
             }
+            onSelectionChanged?(annotations.first(where: { $0.id == selectedID }))
             needsDisplay = true
             return
         }
@@ -976,7 +1036,7 @@ final class ImageEditorCanvasView: NSView {
             if changed.isRasterEffect, let raster = try? ImageEditorRenderer.renderEffects(original: original, annotations: annotations) {
                 effectsImage = raster
             }
-        } else if tool == .highlight {
+        } else if tool == .highlight || tool == .pen {
             let next = normalized(point)
             if let last = freehandPoints.last, hypot(last.x - next.x, last.y - next.y) > 0.002 { freehandPoints.append(next) }
         }
@@ -1020,7 +1080,7 @@ final class ImageEditorCanvasView: NSView {
                                         id: previewAnnotationID ?? UUID())
         let bounds = annotation.bounds
         let drawingSpan = annotation.kind == .line ? max(bounds.width, bounds.height) : bounds.width
-        guard drawingSpan > 0.004 || annotation.kind == .highlight else { return }
+        guard drawingSpan > 0.004 || annotation.kind == .highlight || annotation.kind == .pen else { return }
         if annotation.kind == .text && annotation.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return }
         annotations.append(annotation)
         selectedID = annotation.id
@@ -1030,6 +1090,7 @@ final class ImageEditorCanvasView: NSView {
             annotations.removeLast()
             NSSound.beep()
         }
+        onSelectionChanged?(annotations.first(where: { $0.id == selectedID }))
         onDocumentChanged?(annotations)
     }
 
@@ -1051,6 +1112,7 @@ final class ImageEditorCanvasView: NSView {
         cropDraft = nil
         effectsImage = try ImageEditorRenderer.renderEffects(original: original, annotations: annotations)
         if let selectedID, !annotations.contains(where: { $0.id == selectedID }) { self.selectedID = nil }
+        onSelectionChanged?(annotations.first(where: { $0.id == selectedID }))
         needsDisplay = true
         onCropDraftChanged?()
     }
@@ -1067,12 +1129,16 @@ final class ImageEditorCanvasView: NSView {
         case .ellipse: kind = .ellipse
         case .text: kind = .text
         case .highlight: kind = .highlight
+        case .pen: kind = .pen
         case .redaction: kind = .redaction
         case .pixelation: kind = .pixelation
         }
         let text = textValue.isEmpty ? BiscuitLocalization.string("Text") : textValue
-        return ImageEditorAnnotation(id: id, kind: kind, start: normalized(start), end: normalized(end), points: points,
-                                     text: text, colorHex: selectedColor, lineWidth: lineWidth, fontSize: fontSize)
+        var annotation = ImageEditorAnnotation(id: id, kind: kind, start: normalized(start), end: normalized(end), points: points,
+                                               text: text, colorHex: selectedColor, lineWidth: lineWidth, fontSize: fontSize,
+                                               bold: textBold, italic: textItalic)
+        if kind == .text { annotation.textStyle = textStyle }
+        return annotation
     }
 
     private func normalized(_ point: NSPoint) -> ImageEditorPoint {
@@ -1128,6 +1194,8 @@ final class ImageEditorCanvasView: NSView {
         first.text == second.text &&
         first.colorHex == second.colorHex &&
         first.fontSize == second.fontSize &&
+        first.bold == second.bold && first.italic == second.italic &&
+        first.textStyle == second.textStyle &&
         (first.start == first.end) == (second.start == second.end)
     }
 
@@ -1153,14 +1221,14 @@ final class ImageEditorCanvasView: NSView {
             if source.kind == .arrow || source.kind == .line {
                 result.end = ImageEditorPoint(x: max(0, min(1, source.end.x + dx)),
                                               y: max(0, min(1, source.end.y + dy)))
-            } else if source.kind == .highlight {
+            } else if source.kind == .highlight || source.kind == .pen {
                 result.points = source.points.map { ImageEditorPoint(x: max(0, min(1, $0.x + dx)), y: max(0, min(1, $0.y + dy))) }
             } else {
                 result.start = ImageEditorPoint(x: bounds.minX, y: bounds.minY)
                 result.end = ImageEditorPoint(x: max(bounds.minX + 0.004, min(1, bounds.maxX + dx)),
                                               y: max(bounds.minY + 0.004, min(1, bounds.maxY + dy)))
             }
-        } else if source.kind == .highlight {
+        } else if source.kind == .highlight || source.kind == .pen {
             result.points = source.points.map { ImageEditorPoint(x: max(0, min(1, $0.x + dx)), y: max(0, min(1, $0.y + dy))) }
         } else {
             result.start = ImageEditorPoint(x: max(0, min(1, source.start.x + dx)), y: max(0, min(1, source.start.y + dy)))
@@ -1203,6 +1271,12 @@ public final class ImageEditorWindowController: NSWindowController, NSWindowDele
     private var statusLabel: NSTextField?
     private var closeAfterSave = false
     private var isSaving = false
+    private let colorSampler = NSColorSampler()
+    var sampleColor: ((@escaping (NSColor?) -> Void) -> Void)?
+    private var colorWell: NSColorWell?
+    private var textStyleControl: NSPopUpButton?
+    private var boldControl: NSButton?
+    private var italicControl: NSButton?
 
     public init(
         itemID: UUID,
@@ -1258,7 +1332,7 @@ public final class ImageEditorWindowController: NSWindowController, NSWindowDele
         toolRow.orientation = .horizontal
         toolRow.alignment = .centerY
         toolRow.spacing = 5
-        for (tool, title) in [(ImageEditorTool.select, "Select"), (.crop, "Crop"), (.arrow, "Arrow"), (.line, "Line"), (.rectangle, "Box"), (.ellipse, "Oval"), (.text, "Text"), (.highlight, "Highlight"), (.redaction, "Redact"), (.pixelation, "Pixelate")] {
+        for (tool, title) in [(ImageEditorTool.select, "Select"), (.crop, "Crop"), (.arrow, "Arrow"), (.line, "Line"), (.rectangle, "Box"), (.ellipse, "Oval"), (.text, "Text"), (.pen, "Pen"), (.highlight, "Highlight"), (.redaction, "Redact"), (.pixelation, "Pixelate")] {
             let button = NSButton(title: BiscuitLocalization.string(title), target: self, action: #selector(selectTool(_:)))
             button.tag = ImageEditorTool.allCases.firstIndex(of: tool) ?? 0
             button.bezelStyle = .texturedRounded
@@ -1269,17 +1343,75 @@ public final class ImageEditorWindowController: NSWindowController, NSWindowDele
         let cancelCrop = NSButton(title: BiscuitLocalization.string("Cancel Crop"), target: self, action: #selector(cancelCrop(_:)))
         let resetCrop = NSButton(title: BiscuitLocalization.string("Reset Crop"), target: self, action: #selector(resetCrop(_:)))
         applyCropButton = applyCrop; cancelCropButton = cancelCrop; resetCropButton = resetCrop
-        toolRow.addArrangedSubview(applyCrop); toolRow.addArrangedSubview(cancelCrop); toolRow.addArrangedSubview(resetCrop)
+        let detailRow = NSStackView()
+        detailRow.orientation = .horizontal
+        detailRow.alignment = .centerY
+        detailRow.spacing = 5
+        detailRow.addArrangedSubview(applyCrop); detailRow.addArrangedSubview(cancelCrop); detailRow.addArrangedSubview(resetCrop)
 
         let styleRow = NSStackView()
         styleRow.orientation = .horizontal
         styleRow.alignment = .centerY
         styleRow.spacing = 5
-        let colors = NSPopUpButton()
-        colors.addItems(withTitles: ["Red", "Blue", "Black", "White", "Yellow"].map { BiscuitLocalization.string($0) })
-        colors.target = self
-        colors.action = #selector(colorChanged(_:))
-        styleRow.addArrangedSubview(colors)
+        let palette: [(String, String)] = [
+            ("Red", "#E53935"), ("Orange", "#FB8C00"), ("Yellow", "#FFEB3B"),
+            ("Green", "#43A047"), ("Blue", "#1565C0"), ("Purple", "#8E24AA"),
+            ("Black", "#111111"), ("White", "#FFFFFF")
+        ]
+        for (index, entry) in palette.enumerated() {
+            let color = ImageEditorRenderer.color(for: entry.1)
+            let chip = NSImage(size: NSSize(width: 20, height: 20), flipped: false) { rect in
+                let circle = NSBezierPath(ovalIn: rect.insetBy(dx: 2, dy: 2))
+                color.setFill()
+                circle.fill()
+                let rgb = color.usingColorSpace(.sRGB) ?? color
+                let brightness = 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
+                (brightness < 0.4 ? NSColor.white.withAlphaComponent(0.8) : NSColor.black.withAlphaComponent(0.55)).setStroke()
+                circle.lineWidth = 1
+                circle.stroke()
+                return true
+            }
+            chip.isTemplate = false
+            let button = NSButton(image: chip, target: self, action: #selector(swatchChanged(_:)))
+            button.isBordered = false
+            button.imageScaling = .scaleNone
+            button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+            button.tag = index
+            button.toolTip = BiscuitLocalization.string(entry.0)
+            button.setAccessibilityLabel(BiscuitLocalization.string(entry.0))
+            button.identifier = NSUserInterfaceItemIdentifier("editor.swatch.\(index)")
+            detailRow.addArrangedSubview(button)
+        }
+        let colorWell = NSColorWell()
+        colorWell.color = ImageEditorRenderer.color(for: "#E53935")
+        colorWell.toolTip = BiscuitLocalization.string("More Colors")
+        colorWell.identifier = NSUserInterfaceItemIdentifier("editor.moreColors")
+        colorWell.target = self
+        colorWell.action = #selector(colorWellChanged(_:))
+        self.colorWell = colorWell
+        detailRow.addArrangedSubview(colorWell)
+        let sampler = NSButton(image: NSImage(systemSymbolName: "eyedropper", accessibilityDescription: BiscuitLocalization.string("Pick a Color from the Screen"))!, target: self, action: #selector(sampleColorClicked(_:)))
+        sampler.toolTip = BiscuitLocalization.string("Pick a Color from the Screen")
+        sampler.identifier = NSUserInterfaceItemIdentifier("editor.sampleColor")
+        detailRow.addArrangedSubview(sampler)
+        let styles = NSPopUpButton()
+        styles.addItems(withTitles: ImageEditorTextStyle.allCases.map { BiscuitLocalization.string($0.title) })
+        styles.toolTip = BiscuitLocalization.string("Text style")
+        styles.identifier = NSUserInterfaceItemIdentifier("editor.textStyle")
+        styles.target = self
+        styles.action = #selector(textStyleChanged(_:))
+        textStyleControl = styles
+        detailRow.addArrangedSubview(styles)
+        let bold = NSButton(checkboxWithTitle: BiscuitLocalization.string("Bold"), target: self, action: #selector(boldChanged(_:)))
+        bold.state = .on
+        bold.identifier = NSUserInterfaceItemIdentifier("editor.bold")
+        boldControl = bold
+        let italic = NSButton(checkboxWithTitle: BiscuitLocalization.string("Italic"), target: self, action: #selector(italicChanged(_:)))
+        italic.identifier = NSUserInterfaceItemIdentifier("editor.italic")
+        italicControl = italic
+        detailRow.addArrangedSubview(bold)
+        detailRow.addArrangedSubview(italic)
         let widthSlider = NSSlider(value: 0.004, minValue: 0.001, maxValue: 0.02, target: self, action: #selector(widthChanged(_:)))
         widthSlider.widthAnchor.constraint(equalToConstant: 72).isActive = true
         widthSlider.toolTip = BiscuitLocalization.string("Stroke width")
@@ -1320,6 +1452,7 @@ public final class ImageEditorWindowController: NSWindowController, NSWindowDele
         saveButton = save
         styleRow.addArrangedSubview(copy); styleRow.addArrangedSubview(export); styleRow.addArrangedSubview(cancel); styleRow.addArrangedSubview(save)
         toolbar.addArrangedSubview(toolRow)
+        toolbar.addArrangedSubview(detailRow)
         toolbar.addArrangedSubview(styleRow)
 
         let scroll = NSScrollView()
@@ -1353,6 +1486,15 @@ public final class ImageEditorWindowController: NSWindowController, NSWindowDele
         createdCanvas.onUndo = { [weak self] in self?.undo(nil) }
         createdCanvas.onRedo = { [weak self] in self?.redo(nil) }
         canvas = createdCanvas
+        createdCanvas.onSelectionChanged = { [weak self] annotation in
+            guard let self, let canvas = self.canvas else { return }
+            self.colorWell?.color = ImageEditorRenderer.color(for: annotation?.colorHex ?? canvas.selectedColor)
+            let text = annotation?.kind == .text ? annotation : nil
+            let style = text?.textStyle ?? (text == nil ? canvas.textStyle : .standard)
+            self.textStyleControl?.selectItem(at: ImageEditorTextStyle.allCases.firstIndex(of: style) ?? 0)
+            self.boldControl?.state = (text?.bold ?? (text == nil ? canvas.textBold : true)) ? .on : .off
+            self.italicControl?.state = (text?.italic ?? (text == nil ? canvas.textItalic : false)) ? .on : .off
+        }
         scroll.documentView = createdCanvas
         canvasScrollView = scroll
 
@@ -1434,11 +1576,50 @@ public final class ImageEditorWindowController: NSWindowController, NSWindowDele
     @objc private func cancelCrop(_ sender: Any?) { canvas?.cancelCrop() }
     @objc private func resetCrop(_ sender: Any?) { canvas?.resetCrop() }
 
-    @objc private func colorChanged(_ sender: NSPopUpButton) {
-        let values = ["#E53935", "#1565C0", "#111111", "#FFFFFF", "#FFEB3B"]
-        let color = values[max(0, min(values.count - 1, sender.indexOfSelectedItem))]
+    @objc private func swatchChanged(_ sender: NSButton) {
+        let values = ["#E53935", "#FB8C00", "#FFEB3B", "#43A047", "#1565C0", "#8E24AA", "#111111", "#FFFFFF"]
+        guard values.indices.contains(sender.tag) else { return }
+        let color = values[sender.tag]
+        colorWell?.color = ImageEditorRenderer.color(for: color)
         canvas?.selectedColor = color
         canvas?.updateSelectedStyle(colorHex: color)
+    }
+
+    @objc private func sampleColorClicked(_ sender: NSButton) {
+        let completion: (NSColor?) -> Void = { [weak self] color in
+            guard let self, let color, !self.isSaving else { return }
+            self.applyColor(color)
+        }
+        if let sampleColor { sampleColor(completion) }
+        else { colorSampler.show { color in Task { @MainActor in completion(color) } } }
+    }
+
+    private func applyColor(_ value: NSColor) {
+        guard let color = value.usingColorSpace(.sRGB) else { return }
+        let hex = String(format: "#%02X%02X%02X", Int((color.redComponent * 255).rounded()),
+                         Int((color.greenComponent * 255).rounded()), Int((color.blueComponent * 255).rounded()))
+        colorWell?.color = color
+        canvas?.selectedColor = hex
+        canvas?.updateSelectedStyle(colorHex: hex)
+    }
+
+    @objc private func colorWellChanged(_ sender: NSColorWell) { applyColor(sender.color) }
+
+    @objc private func textStyleChanged(_ sender: NSPopUpButton) {
+        guard ImageEditorTextStyle.allCases.indices.contains(sender.indexOfSelectedItem) else { return }
+        let style = ImageEditorTextStyle.allCases[sender.indexOfSelectedItem]
+        canvas?.textStyle = style
+        canvas?.updateSelectedStyle(textStyle: style)
+    }
+    @objc private func boldChanged(_ sender: NSButton) {
+        let value = sender.state == .on
+        canvas?.textBold = value
+        canvas?.updateSelectedStyle(bold: value)
+    }
+    @objc private func italicChanged(_ sender: NSButton) {
+        let value = sender.state == .on
+        canvas?.textItalic = value
+        canvas?.updateSelectedStyle(italic: value)
     }
 
     @objc private func widthChanged(_ sender: NSSlider) {

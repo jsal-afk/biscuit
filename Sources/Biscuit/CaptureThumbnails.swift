@@ -1,7 +1,8 @@
 import AppKit
+import UniformTypeIdentifiers
 
 @MainActor
-final class CaptureThumbnailShelf {
+final class CaptureThumbnailShelf: NSObject, NSWindowDelegate {
     private let panel: NSPanel
     private let scrollView: NSScrollView
     private let documentView: CaptureThumbnailDocumentView
@@ -9,14 +10,18 @@ final class CaptureThumbnailShelf {
     private let previewImageView: NSImageView
     private let onText: (String) -> Void
     private let onCopiedText: (String) -> Void
-    private let onCopiedImage: () -> Void
+    private let onCopiedImage: (Data) -> Void
     private let onEditImage: (URL) -> Void
     private let pasteboard: NSPasteboard
     private var rows: [CaptureThumbnailView] = []
     private var imageFileMutationLeases = ImageFileMutationLeases()
     private var previewedURL: URL?
+    private var previewData: Data?
+    private var hoverPanel: NSPanel?
     private var autoHideEnabled: Bool
     private var autoHideTimer: CaptureThumbnailAutoHideTimer?
+    private var previewButtons: [String: NSButton] = [:]
+    private var pinnedWindows: [NSWindow] = []
     private var hoveredThumbnailURLs = Set<URL>()
     private var activeShelfDragCount = 0
     private var isEnabled = true
@@ -27,7 +32,7 @@ final class CaptureThumbnailShelf {
     init(
         onText: @escaping (String) -> Void,
         onCopiedText: @escaping (String) -> Void,
-        onCopiedImage: @escaping () -> Void,
+        onCopiedImage: @escaping (Data) -> Void,
         onEditImage: @escaping (URL) -> Void,
         autoHideEnabled: Bool = false,
         pasteboard: NSPasteboard = .general
@@ -51,15 +56,16 @@ final class CaptureThumbnailShelf {
         shelfScrollView.autoresizingMask = [.width, .height]
         content.addSubview(shelfScrollView)
 
-        let imageView = NSImageView(frame: NSRect(x: 10, y: 10, width: 340, height: 250))
+        let imageView = NSImageView(frame: NSRect(x: 12, y: 52, width: 776, height: 496))
+        imageView.autoresizingMask = [.width, .height]
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.imageAlignment = .alignCenter
-        let previewContent = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 360, height: 270))
+        let previewContent = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 800, height: 560))
         previewContent.autoresizingMask = [.width, .height]
         previewContent.material = .hudWindow
         previewContent.state = .active
         previewContent.addSubview(imageView)
-        let shelfPreviewPanel = NSPanel(contentRect: previewContent.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let shelfPreviewPanel = CapturePreviewPanel(contentRect: previewContent.frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
 
         panel = shelfPanel
         scrollView = shelfScrollView
@@ -72,6 +78,25 @@ final class CaptureThumbnailShelf {
         self.onEditImage = onEditImage
         self.pasteboard = pasteboard
         self.autoHideEnabled = autoHideEnabled
+        super.init()
+        shelfPreviewPanel.onEscape = { [weak self] in self?.hidePreview() }
+        let buttons = NSStackView()
+        buttons.orientation = .horizontal
+        buttons.alignment = .centerY
+        buttons.spacing = 5
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+        for (title, action) in [("Copy", #selector(copyPreview(_:))), ("Save…", #selector(savePreview(_:))),
+                                ("Pin", #selector(pinPreview(_:))), ("Edit", #selector(editPreview(_:))),
+                                ("Copy Text", #selector(copyPreviewText(_:))), ("Close", #selector(closePreview(_:)))] {
+            let button = NSButton(title: BiscuitLocalization.string(title), target: self, action: action)
+            previewButtons[title] = button
+            buttons.addArrangedSubview(button)
+        }
+        previewContent.addSubview(buttons)
+        NSLayoutConstraint.activate([
+            buttons.centerXAnchor.constraint(equalTo: previewContent.centerXAnchor),
+            buttons.bottomAnchor.constraint(equalTo: previewContent.bottomAnchor, constant: -10)
+        ])
         self.autoHideTimer = CaptureThumbnailAutoHideTimer { [weak self] in self?.autoHideShelf() }
 
         shelfPanel.level = .floating
@@ -90,8 +115,11 @@ final class CaptureThumbnailShelf {
         shelfPreviewPanel.isOpaque = false
         shelfPreviewPanel.backgroundColor = .clear
         shelfPreviewPanel.hasShadow = true
-        shelfPreviewPanel.ignoresMouseEvents = true
+        shelfPreviewPanel.ignoresMouseEvents = false
         shelfPreviewPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        shelfPreviewPanel.isReleasedWhenClosed = false
+        shelfPreviewPanel.delegate = self
+        shelfPreviewPanel.title = BiscuitLocalization.string("Capture Preview")
         shelfPreviewPanel.contentView = previewContent
         BiscuitLocalization.applyInterfaceDirection(to: shelfPreviewPanel)
     }
@@ -120,12 +148,10 @@ final class CaptureThumbnailShelf {
             frame: NSRect(x: 7, y: 0, width: panelWidth - 28, height: rowHeight - 8),
             image: thumbnail ?? NSImage(size: NSSize(width: 1, height: 1)),
             fileURL: fileURL,
-            onHover: { [weak self] image, url in
-                self?.enterThumbnail(url)
-                self?.showPreview(image, fileURL: url)
-            },
+            onHover: { [weak self] image, url in self?.enterThumbnail(url, image: image) },
             onExit: { [weak self] url in self?.exitThumbnail(url) },
-            onClick: { [weak self] url in self?.copyImage(from: url) },
+            onClick: { [weak self] url in self?.openThumbnail(url) },
+            onCopyImage: { [weak self] url in self?.copyImage(from: url) },
             onCopyText: { [weak self] url in self?.copyText(from: url) },
             onEditImage: { [weak self] url in self?.onEditImage(url) },
             onUnavailable: { [weak self] url, error in self?.reportUnavailable(url, error: error) },
@@ -145,6 +171,7 @@ final class CaptureThumbnailShelf {
         let removed = Set(urls.map(\.standardizedFileURL))
         hoveredThumbnailURLs.subtract(removed)
         guard !removed.isEmpty else { return [] }
+        hideHover()
         rows.removeAll { row in
             guard removed.contains(row.fileURL.standardizedFileURL) else { return false }
             row.removeFromSuperview()
@@ -176,6 +203,12 @@ final class CaptureThumbnailShelf {
         }
         if previewedURL?.standardizedFileURL == oldKey {
             previewedURL = newURL.standardizedFileURL
+            if let data = try? Data(contentsOf: newURL), let image = NSImage(data: data) {
+                previewData = data
+                previewImageView.image = image
+            } else {
+                hidePreview()
+            }
         }
     }
 
@@ -209,20 +242,76 @@ final class CaptureThumbnailShelf {
     #if BISCUIT_SMOKE
     func smokeBeginDragLease(for url: URL) { beginDrag(for: url) }
     func smokeEndDragLease(for url: URL) { endDrag(for: url) }
+    func smokeClickThumbnail() {
+        guard let row = rows.first, let window = row.window else { return }
+        let point = row.convert(NSPoint(x: 10, y: 40), to: nil)
+        guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+                                            timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                            eventNumber: 1, clickCount: 1, pressure: 1),
+              let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                                          timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                          eventNumber: 2, clickCount: 1, pressure: 0) else { return }
+        row.mouseDown(with: down)
+        row.mouseUp(with: up)
+    }
+    func smokePreviewButton(_ title: String) { previewButtons[title]?.performClick(nil) }
+    var smokeShelfWindow: NSWindow { panel }
+    var smokePreviewWindow: NSWindow { previewPanel }
+    var smokePreviewData: Data? { previewData }
+    var smokePinnedWindows: [NSWindow] { pinnedWindows }
+    func smokeExitThumbnail(_ url: URL) { exitThumbnail(url) }
+    var smokeHoverVisible: Bool { hoverPanel?.isVisible == true }
+    func smokeEnterThumbnail(_ url: URL, image: NSImage) { enterThumbnail(url, image: image) }
+    func smokeCloseAll() {
+        hidePreview()
+        for window in pinnedWindows { window.close() }
+        panel.orderOut(nil)
+    }
     #endif
 
     private func hidePreview() {
+        previewData = nil
+        previewImageView.image = nil
+        hideHover()
         previewPanel.orderOut(nil)
         previewedURL = nil
     }
-    private func enterThumbnail(_ url: URL) {
+    private func enterThumbnail(_ url: URL, image: NSImage) {
         hoveredThumbnailURLs.insert(url.standardizedFileURL)
         autoHideTimer?.cancel()
+        guard previewedURL == nil, activeShelfDragCount == 0,
+              let visible = panel.screen?.visibleFrame else { return }
+        if hoverPanel == nil {
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            let view = NSImageView()
+            view.imageScaling = .scaleProportionallyUpOrDown
+            panel.contentView = view
+            panel.level = .floating
+            panel.ignoresMouseEvents = true
+            panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+            hoverPanel = panel
+        }
+        guard let hoverPanel, let view = hoverPanel.contentView as? NSImageView else { return }
+        let width = min(360, visible.width)
+        let height = min(270, visible.height)
+        let frame = CGRect(x: max(visible.minX, panel.frame.minX - width - 10),
+                           y: min(max(visible.minY, NSEvent.mouseLocation.y - height / 2), visible.maxY - height),
+                           width: width, height: height)
+        view.image = image
+        BiscuitPresentation.setFrame(frame, for: hoverPanel, display: false)
+        _ = BiscuitPresentation.show(hoverPanel, key: false)
+    }
+
+    private func hideHover() {
+        hoverPanel?.orderOut(nil)
+        (hoverPanel?.contentView as? NSImageView)?.image = nil
     }
 
     private func exitThumbnail(_ url: URL) {
         hoveredThumbnailURLs.remove(url.standardizedFileURL)
-        hidePreview()
+        if hoveredThumbnailURLs.isEmpty { hideHover() }
         updateAutoHideTimer()
     }
 
@@ -242,7 +331,6 @@ final class CaptureThumbnailShelf {
             return
         }
         panel.orderOut(nil)
-        hidePreview()
     }
 
 
@@ -287,12 +375,7 @@ final class CaptureThumbnailShelf {
 
     private func copyImage(from url: URL) {
         do {
-            let data = try Data(contentsOf: url)
-            pasteboard.clearContents()
-            guard pasteboard.setData(data, forType: .png) else {
-                throw CaptureFailure.pasteboardWriteFailed
-            }
-            onCopiedImage()
+            try copyImage(Data(contentsOf: url))
         } catch {
             if !FileManager.default.fileExists(atPath: url.path) {
                 reportUnavailable(url, error: error)
@@ -300,6 +383,12 @@ final class CaptureThumbnailShelf {
                 showError(error, title: BiscuitLocalization.string("Could not copy capture"))
             }
         }
+    }
+
+    private func copyImage(_ data: Data) throws {
+        pasteboard.clearContents()
+        guard pasteboard.setData(data, forType: .png) else { throw CaptureFailure.pasteboardWriteFailed }
+        onCopiedImage(data)
     }
 
     private func copyText(from url: URL) {
@@ -330,25 +419,110 @@ final class CaptureThumbnailShelf {
         }
     }
 
-    private func showPreview(_ image: NSImage, fileURL: URL) {
-        guard FileManager.default.isReadableFile(atPath: fileURL.path) else {
-            reportUnavailable(fileURL, error: Self.unavailableFileError(fileURL))
+    private func openThumbnail(_ url: URL) {
+        guard let data = try? Data(contentsOf: url), let image = NSImage(data: data) else {
+            reportUnavailable(url, error: Self.unavailableFileError(url))
             return
         }
+        do { try copyImage(data) }
+        catch { showError(error, title: BiscuitLocalization.string("Could not copy capture")) }
+        showPreview(image: image, data: data, fileURL: url)
+    }
+
+    @objc private func copyPreview(_ sender: Any?) {
+        guard let data = previewData else { return }
+        do { try copyImage(data) }
+        catch { showError(error, title: BiscuitLocalization.string("Could not copy capture")) }
+    }
+    @objc private func copyPreviewText(_ sender: Any?) {
+        if let url = previewedURL { copyText(from: url) }
+    }
+    @objc private func editPreview(_ sender: Any?) {
+        if let url = previewedURL { onEditImage(url) }
+    }
+    @objc private func savePreview(_ sender: Any?) {
+        guard let url = previewedURL, let data = previewData else { return }
+        let save = NSSavePanel()
+        save.nameFieldStringValue = url.lastPathComponent
+        save.allowedContentTypes = [.png]
+#if BISCUIT_SMOKE
+        ParityFixtureApplication.prepareFilePanel(save)
+#endif
+        BiscuitPresentation.beginSheet(save, for: previewPanel) { [weak self] response in
+            guard response == .OK, let destination = save.url, let self else { return }
+            guard self.previewedURL == url, self.previewData == data,
+                  FileManager.default.fileExists(atPath: url.path) else {
+                self.showError(Self.unavailableFileError(url), title: BiscuitLocalization.string("Capture changed while saving"))
+                return
+            }
+            Task { @MainActor [weak self] in
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try Self.exportPreviewData(data, source: url, destination: destination)
+                    }.value
+                } catch {
+                    self?.showError(error, title: BiscuitLocalization.string("Could not save capture"))
+                }
+            }
+        }
+    }
+
+    nonisolated static func exportPreviewData(_ data: Data, source: URL, destination: URL) throws {
+        let sourcePath = source.standardizedFileURL.resolvingSymlinksInPath()
+        let destinationPath = destination.standardizedFileURL.resolvingSymlinksInPath()
+        if sourcePath == destinationPath { return }
+        let manager = FileManager.default
+        if let sourceAttributes = try? manager.attributesOfItem(atPath: source.path),
+           let destinationAttributes = try? manager.attributesOfItem(atPath: destination.path),
+           let sourceDevice = sourceAttributes[.systemNumber] as? NSNumber,
+           let destinationDevice = destinationAttributes[.systemNumber] as? NSNumber,
+           let sourceInode = sourceAttributes[.systemFileNumber] as? NSNumber,
+           let destinationInode = destinationAttributes[.systemFileNumber] as? NSNumber,
+           sourceDevice == destinationDevice, sourceInode == destinationInode { return }
+        try data.write(to: destination, options: .atomic)
+    }
+
+    @objc private func closePreview(_ sender: Any?) { hidePreview() }
+    @objc private func pinPreview(_ sender: Any?) {
+        guard let image = previewImageView.image else { return }
+        let size = image.size
+        let factor = min(1, 600 / max(1, max(size.width, size.height)))
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: max(160, size.width * factor), height: max(120, size.height * factor)),
+                            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false)
+        let view = CapturePinnedImageView(frame: panel.contentView?.bounds ?? .zero)
+        view.autoresizingMask = [.width, .height]
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.image = image
+        panel.contentView = view
+        panel.title = BiscuitLocalization.string("Pinned Image")
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isReleasedWhenClosed = false
+        panel.delegate = self
+        BiscuitPresentation.center(panel)
+        if BiscuitPresentation.show(panel, key: false) { pinnedWindows.append(panel) }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        if window === previewPanel {
+            hidePreview()
+        }
+        pinnedWindows.removeAll { $0 === window }
+    }
+
+    private func showPreview(image: NSImage, data: Data, fileURL: URL) {
+        hideHover()
         previewImageView.image = image
+        previewData = data
         previewedURL = fileURL.standardizedFileURL
-        let size = previewPanel.frame.size
-        let pointer = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? NSScreen.main
-        let visible = screen?.visibleFrame ?? .zero
-        var x = pointer.x + 18
-        var y = pointer.y + 18
-        if x + size.width > visible.maxX { x = pointer.x - size.width - 18 }
-        if y + size.height > visible.maxY { y = visible.maxY - size.height }
-        x = max(visible.minX, min(x, visible.maxX - size.width))
-        y = max(visible.minY, min(y, visible.maxY - size.height))
-        BiscuitPresentation.setFrame(NSRect(origin: NSPoint(x: x, y: y), size: previewPanel.frame.size), for: previewPanel, display: false)
-        guard BiscuitPresentation.show(previewPanel, key: false) else { return }
+        BiscuitPresentation.center(previewPanel)
+        guard BiscuitPresentation.show(previewPanel) else {
+            hidePreview()
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     private func reportUnavailable(_ url: URL, error: Error) {
@@ -417,6 +591,50 @@ final class CaptureThumbnailShelf {
 }
 
 @MainActor
+private final class CapturePinnedImageView: NSImageView {
+    override func scrollWheel(with event: NSEvent) {
+        resize(factor: exp(event.scrollingDeltaY * 0.012))
+    }
+
+    override func magnify(with event: NSEvent) {
+        resize(factor: max(0.1, 1 + event.magnification))
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2, let image, let window {
+            let size = image.size
+            let frame = window.frameRect(forContentRect: NSRect(origin: .zero, size: size))
+            setSize(frame.size)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    private func resize(factor: CGFloat) {
+        guard factor.isFinite, let window else { return }
+        setSize(NSSize(width: window.frame.width * factor, height: window.frame.height * factor))
+    }
+
+    private func setSize(_ size: NSSize) {
+        guard let window, let screen = window.screen ?? NSScreen.main else { return }
+        let bounds = screen.visibleFrame
+        let scale = min(1, bounds.width / max(1, size.width), bounds.height / max(1, size.height))
+        let width = max(160, size.width * scale)
+        let height = max(120, size.height * scale)
+        let origin = NSPoint(x: min(max(bounds.minX, window.frame.midX - width / 2), bounds.maxX - width),
+                             y: min(max(bounds.minY, window.frame.midY - height / 2), bounds.maxY - height))
+        BiscuitPresentation.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), for: window, display: true)
+    }
+}
+
+@MainActor
+private final class CapturePreviewPanel: NSPanel {
+    var onEscape: (() -> Void)?
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { onEscape?() }
+}
+
+@MainActor
 private final class CaptureThumbnailDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
@@ -429,6 +647,7 @@ private final class CaptureThumbnailView: NSView, NSDraggingSource {
     private let onHover: (NSImage, URL) -> Void
     private let onExit: (URL) -> Void
     private let onClick: (URL) -> Void
+    private let onCopyImage: (URL) -> Void
     private let onCopyText: (URL) -> Void
     private let onEditImage: (URL) -> Void
     private let onClose: (URL) -> Void
@@ -447,6 +666,7 @@ private final class CaptureThumbnailView: NSView, NSDraggingSource {
         onHover: @escaping (NSImage, URL) -> Void,
         onExit: @escaping (URL) -> Void,
         onClick: @escaping (URL) -> Void,
+        onCopyImage: @escaping (URL) -> Void,
         onCopyText: @escaping (URL) -> Void,
         onEditImage: @escaping (URL) -> Void,
         onUnavailable: @escaping (URL, Error) -> Void,
@@ -459,6 +679,7 @@ private final class CaptureThumbnailView: NSView, NSDraggingSource {
         self.onHover = onHover
         self.onExit = onExit
         self.onClick = onClick
+        self.onCopyImage = onCopyImage
         self.onCopyText = onCopyText
         self.onEditImage = onEditImage
         self.onUnavailable = onUnavailable
@@ -491,7 +712,12 @@ private final class CaptureThumbnailView: NSView, NSDraggingSource {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.black.withAlphaComponent(0.62).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).fill()
-        image.draw(in: bounds.insetBy(dx: 5, dy: 5), from: .zero, operation: .sourceOver, fraction: 1)
+        let area = bounds.insetBy(dx: 5, dy: 5)
+        let size = image.size
+        let scale = min(area.width / size.width, area.height / size.height)
+        let width = size.width * scale, height = size.height * scale
+        let fitted = NSRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height)
+        image.draw(in: fitted, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         if let title, !title.isEmpty {
             let paragraph = NSMutableParagraphStyle()
             paragraph.lineBreakMode = .byTruncatingTail
@@ -518,9 +744,9 @@ private final class CaptureThumbnailView: NSView, NSDraggingSource {
     private func updateAccessibilityLabel() {
         let accessibilityLabel: String
         if let title, !title.isEmpty {
-            accessibilityLabel = BiscuitLocalization.format("%1$@: Screenshot; Edit Image on hover or in the context menu, click to copy, drag to attach", arguments: [title])
+            accessibilityLabel = BiscuitLocalization.format("%1$@: Screenshot; click to preview and copy, drag to attach", arguments: [title])
         } else {
-            accessibilityLabel = BiscuitLocalization.string("Screenshot; Edit Image on hover or in the context menu, click to copy, drag to attach")
+            accessibilityLabel = BiscuitLocalization.string("Screenshot; click to preview and copy, drag to attach")
         }
         setAccessibilityLabel(accessibilityLabel)
         toolTip = title
@@ -589,7 +815,7 @@ private final class CaptureThumbnailView: NSView, NSDraggingSource {
     }
 
     @objc private func copyImageFromMenu() {
-        onClick(fileURL)
+        onCopyImage(fileURL)
     }
 
     @objc private func copyTextFromMenu() {

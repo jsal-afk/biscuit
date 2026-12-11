@@ -171,7 +171,7 @@ enum BiscuitSmoke {
                     onText: { _ in },
                     onImage: { _ in },
                     onCopiedText: { _ in },
-                    onCopiedImage: {},
+                    onCopiedImage: { _ in },
                     onEditImage: { _ in }
                 )
                 let result: Result<URL, Error> = await withCheckedContinuation { continuation in
@@ -474,7 +474,7 @@ enum BiscuitSmoke {
         let shelf = CaptureThumbnailShelf(
             onText: { _ in },
             onCopiedText: { _ in },
-            onCopiedImage: {},
+            onCopiedImage: { _ in },
             onEditImage: { _ in },
             pasteboard: pasteboard
         )

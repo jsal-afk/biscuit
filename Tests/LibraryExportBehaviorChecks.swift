@@ -48,6 +48,10 @@ enum LibraryExportBehaviorChecks {
         guard let sourceURL = store.imageURL(for: item) else {
             throw CheckFailure(description: "LibraryStore did not retain the source image")
         }
+        try check(sourceURL.standardizedFileURL != fixtureURL.standardizedFileURL,
+                  "import stores a managed copy rather than editing the selected file")
+        let fixtureBytes = try Data(contentsOf: fixtureURL)
+        try check(fixtureBytes == png, "import preserves the original file")
         let sourceBytes = try Data(contentsOf: sourceURL)
         let destinationDirectory = root.appendingPathComponent("destinations", isDirectory: true)
         try fileManager.createDirectory(at: destinationDirectory, withIntermediateDirectories: false)

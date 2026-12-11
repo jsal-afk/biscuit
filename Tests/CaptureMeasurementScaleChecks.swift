@@ -49,7 +49,7 @@ enum CaptureMeasurementScaleChecks {
         let ordinaryImage = try makeImage(width: 1_649, height: 1_100)
         let controller = CaptureController(
             onText: { _ in }, onImage: { _ in }, onCopiedText: { _ in },
-            onCopiedImage: {}, onEditImage: { _ in }
+            onCopiedImage: { _ in }, onEditImage: { _ in }
         )
         let startedAt = ProcessInfo.processInfo.systemUptime
 
